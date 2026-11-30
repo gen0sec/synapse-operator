@@ -466,12 +466,13 @@ spec:
       keys: [enrich.lua, limit.lua]
 ```
 
-- **The operator copies the files into the config Secret.** It renders `snippet.enabled: true` and `snippet.flow_by_axon.files`. Each file is `/etc/synapse/config/axon.flow.<i>.<key>.<hash>.lua`. The hash is of the content.
-- **An edit rolls the pods.** The name changes, so `config.yaml` changes, and so does the restart hash. Synapse reads the files at start.
+- **The operator copies the files into the config Secret.** It renders `snippet.enabled: true` and `snippet.flow_by_axon.files`. Each file is `/etc/synapse/config/axon.flow.<i>.<stem>.<hash>.lua`. The stem is a sanitised form of the key: anything outside letters, digits, `-` and `_` becomes `_`, and a `.lua` suffix is dropped. The hash is of the content.
+- **An edit rolls the pods.** The name changes, so `config.yaml` changes, and so does the restart hash, which snippets are not excluded from. The new pods load the new files at start. A pod the roll has not reached yet also reloads, because Synapse watches `config.yaml` and re-applies `snippet` on a change. That happens once kubelet has synced the Secret, which takes up to about a minute. A reload that fails keeps the previous snippets running.
 - **`spec.config.snippet` still passes through,** for `required`, `hot_reload`, limits and the rest. While `spec.snippet` is set, `snippet.enabled` and `snippet.flow_by_axon.file`, `files` and `block` are refused there with `ConfigValid` false. With `spec.snippet` unset, nothing is owned.
 - **A file is at most 256 KiB,** and the config Secret holds everything under 1,000,000 bytes.
 - **A source the operator cannot read changes nothing that runs.** `ConfigValid` is false with `SnippetSourceNotFound`, `SnippetKeyNotFound` or `SnippetTooLarge`. The DaemonSet stays as it was.
 - **Fail open, unless `required`.** A file Synapse cannot compile or vets as unsafe is logged, and the agent runs with no snippets. With `spec.config.snippet.required: true` the agent fails to start. On a rolling update that stalls the roll on the first node, and the other nodes keep the old pods.
+- **The ConfigMap is trusted code.** Whoever can edit it runs Lua in the privileged, host-network agent on every selected node. Give it the same RBAC as the SynapseAgent itself, and use a dedicated ConfigMap in a namespace only agent admins can write. Synapse's sandbox bounds a buggy script, not a hostile one.
 - **The files pass Synapse's vetting.** A mounted Secret file is owned by root and is not world-writable.
 
 ### EVE log
