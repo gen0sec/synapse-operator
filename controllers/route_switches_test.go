@@ -170,3 +170,33 @@ func TestRender_TheOlderModesHTTPRouteTakesTheRouteSwitches(t *testing.T) {
 		}
 	})
 }
+
+// Ingresses are rendered in the order of namespace and name, and the first to
+// claim a host and path keeps it.
+func TestRender_RouteSwitchesOnASharedHost(t *testing.T) {
+	const host = "h.example.com"
+	t.Run("a switch stays on the paths of its own Ingress", func(t *testing.T) {
+		a := annotated(ingressIn("zzz", "a", host, "/a"), "forwarded-for", "false", "circuit-breaker", "false")
+		b := ingressIn("zzz", "b", host, "/b")
+		rendered, _ := renderIngressesWith(t, "cluster.local", a, b)
+		paths := parseV2(t, rendered).Hosts[host].Paths
+		if r := paths["/a"]; r.ForwardedFor == nil || *r.ForwardedFor || r.CircuitBreaker == nil || *r.CircuitBreaker {
+			t.Errorf("/a: forwarded_for %v, circuit_breaker %v, want both false\n%s", r.ForwardedFor, r.CircuitBreaker, rendered)
+		}
+		if r, ok := paths["/b"]; !ok || r.ForwardedFor != nil || r.CircuitBreaker != nil {
+			t.Errorf("/b: present %v, forwarded_for %v, circuit_breaker %v, want a route with neither\n%s", ok, r.ForwardedFor, r.CircuitBreaker, rendered)
+		}
+	})
+	t.Run("the first writer of a path keeps its settings", func(t *testing.T) {
+		first := annotated(ingressIn("zzz", "a", host, "/"), "forwarded-for", "false")
+		second := annotated(ingressIn("zzz", "b", host, "/"), "circuit-breaker", "false")
+		rendered, _ := renderIngressesWith(t, "cluster.local", second, first)
+		r := parseV2(t, rendered).Hosts[host].Paths["/"]
+		if r.ForwardedFor == nil || *r.ForwardedFor {
+			t.Errorf("forwarded_for is %v, want false from the first writer\n%s", r.ForwardedFor, rendered)
+		}
+		if r.CircuitBreaker != nil {
+			t.Errorf("circuit_breaker is %v: the losing Ingress wrote a switch\n%s", *r.CircuitBreaker, rendered)
+		}
+	})
+}
