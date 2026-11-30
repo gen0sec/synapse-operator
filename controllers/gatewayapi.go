@@ -81,6 +81,9 @@ type gatewayStatuses struct {
 	// routes holds, per route, the status of the parents that are ours. A
 	// route none of whose parents is ours is not in it.
 	routes map[types.NamespacedName][]gwv1.RouteParentStatus
+	// routeSwitchRefused holds, per route, the route-switch annotations
+	// whose value is not true or false.
+	routeSwitchRefused map[types.NamespacedName][]string
 }
 
 const (
@@ -178,6 +181,8 @@ type gwMatch struct {
 	refused bool
 	servers []backend
 	headers gwHeaders
+	// forwardedFor and circuitBreaker are the route's switches.
+	forwardedFor, circuitBreaker *bool
 	// what names the match in a message: "rule 0, match 1".
 	what string
 
@@ -198,6 +203,8 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		classes:  map[string][]metav1.Condition{},
 		gateways: map[types.NamespacedName]gwv1.GatewayStatus{},
 		routes:   map[types.NamespacedName][]gwv1.RouteParentStatus{},
+
+		routeSwitchRefused: map[types.NamespacedName][]string{},
 	}
 	bound := boundGatewayClasses(in.classes, in.proxy)
 	for i := range in.classes {
@@ -318,6 +325,9 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		rt, parents, rules := a.rt, a.parents, a.rules
 		key := types.NamespacedName{Namespace: rt.Namespace, Name: rt.Name}
 		notes := slices.Concat(rules.unsupported, a.partial)
+		if len(rules.routeSwitchRefused) > 0 {
+			out.routeSwitchRefused[key] = rules.routeSwitchRefused
+		}
 		for _, n := range a.accepted {
 			p := &parents[n]
 			switch {
@@ -757,6 +767,8 @@ type ruleSet struct {
 	unsupported []string
 	// refReason is why a backend could not be used, when one could not.
 	refReason, refMessage string
+	// routeSwitchRefused lists the switch annotations that are not true or false.
+	routeSwitchRefused []string
 }
 
 // rules turns a route's rules into matches on each of its hosts.
@@ -774,6 +786,8 @@ type ruleSet struct {
 // place without holding more than it asked for.
 func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 	var set ruleSet
+	var forwardedFor, circuitBreaker *bool
+	forwardedFor, circuitBreaker, set.routeSwitchRefused = parseRouteSwitches(rt.Annotations)
 	position := 0
 	for ri, rule := range rt.Spec.Rules {
 		what := fmt.Sprintf("rule %d", ri)
@@ -837,6 +851,7 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 				set.matches = append(set.matches, gwMatch{
 					host: host, kind: kind, value: value, regex: written, method: method, conditions: conditions,
 					refused: refused, servers: servers, headers: headers, what: where,
+					forwardedFor: forwardedFor, circuitBreaker: circuitBreaker,
 					created: rt.CreationTimestamp, route: types.NamespacedName{Namespace: rt.Namespace, Name: rt.Name}, position: position,
 				})
 			}
@@ -1192,9 +1207,10 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 	}
 	// What a route sets goes in with it; what it adds to and removes is
 	// written beside that.
-	changes := func(rc *routeCfg, h gwHeaders) {
-		rc.reqAdd, rc.reqRemove = h.reqAdd, h.reqRemove
-		rc.respAdd, rc.respRemove = h.respAdd, h.respRemove
+	changes := func(rc *routeCfg, mt gwMatch) {
+		rc.reqAdd, rc.reqRemove = mt.headers.reqAdd, mt.headers.reqRemove
+		rc.respAdd, rc.respRemove = mt.headers.respAdd, mt.headers.respRemove
+		rc.forwardedFor, rc.circuitBreaker = mt.forwardedFor, mt.circuitBreaker
 	}
 	for _, host := range sortedKeys(byHost) {
 		ms := byHost[host]
@@ -1204,7 +1220,7 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 				// Its headers are its own: a route of a v2 file has the
 				// ones it lists, each way, and no other route's.
 				if m.addRoute(host, mt.value, mt.servers, annSettings{}, mt.headers.reqSet, mt.headers.respSet) {
-					changes(m.hosts[host][plainPathKey(mt.value)], mt.headers)
+					changes(m.hosts[host][plainPathKey(mt.value)], mt)
 					served[mt.route]++
 				}
 			}
@@ -1236,7 +1252,7 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 			// would come before `gateway:9`.
 			label := fmt.Sprintf("gateway:%05d", i)
 			if m.addExprRoute(host, label, expr, mt.servers, mt.headers.reqSet, mt.headers.respSet) {
-				changes(m.hosts[host][label], mt.headers)
+				changes(m.hosts[host][label], mt)
 				served[mt.route]++
 			}
 		}

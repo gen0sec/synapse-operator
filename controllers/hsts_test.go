@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -451,5 +453,95 @@ func TestRender_HSTSSameNamespaceFirstWriterWinsAcrossKinds(t *testing.T) {
 	}
 	if got := eventsOf(events, "HostSettingConflict"); len(got) != 1 {
 		t.Errorf("events = %q, want one HostSettingConflict", got)
+	}
+}
+
+// The two route switches are read on an HTTPRoute of a SynapseProxy Gateway,
+// on plain routes and on routes chosen by an expression, and nothing else
+// they carry is.
+func TestProxyGateway_RouteSwitchAnnotations(t *testing.T) {
+	const prefixKey = "synapse.gen0sec.com/"
+	w := newGwWorld()
+	w.in.gateways = []gwv1.Gateway{gateway("edge", "web", httpListener("http", 80, "a.example.com"), httpListener("http2", 80, "b.example.com"), httpListener("http3", 80, "c.example.com"), httpListener("http4", 80, "d.example.com"))}
+	off := httpRoute("off", []string{"a.example.com"}, to("app", prefix("/")))
+	off.Annotations = map[string]string{prefixKey + "forwarded-for": " False ", prefixKey + "circuit-breaker": "FALSE"}
+	on := httpRoute("on", []string{"b.example.com"}, to("app", prefix("/")))
+	on.Annotations = map[string]string{prefixKey + "forwarded-for": "true", prefixKey + "circuit-breaker": "true"}
+	bad := httpRoute("bad", []string{"c.example.com"}, to("app", prefix("/")))
+	bad.Annotations = map[string]string{prefixKey + "forwarded-for": "maybe", prefixKey + "circuit-breaker": "false"}
+	// On the same Gateway, a route with the annotation on an expression match and a route without it.
+	expr := httpRoute("expr", []string{"d.example.com"}, to("app", onMethod("GET", prefix("/"))))
+	expr.Annotations = map[string]string{prefixKey + "forwarded-for": "false"}
+	plain := httpRoute("plain", []string{"d.example.com"}, to("app2", prefix("/other")))
+	w.in.routes = []gwv1.HTTPRoute{off, on, bad, expr, plain}
+	m, st := w.translate()
+	hosts := parseV2(t, renderUpstreamsV2(m)).Hosts
+	check := func(host, key string, ff, cb *bool) {
+		t.Helper()
+		r, ok := hosts[host].Paths[key]
+		if !ok {
+			t.Fatalf("%s: no route %q in %v", host, key, hosts[host].Paths)
+		}
+		if (r.ForwardedFor == nil) != (ff == nil) || (ff != nil && *r.ForwardedFor != *ff) {
+			t.Errorf("%s %q: forwarded_for is %v, want %v", host, key, r.ForwardedFor, ff)
+		}
+		if (r.CircuitBreaker == nil) != (cb == nil) || (cb != nil && *r.CircuitBreaker != *cb) {
+			t.Errorf("%s %q: circuit_breaker is %v, want %v", host, key, r.CircuitBreaker, cb)
+		}
+	}
+	check("a.example.com", "/", ptr(false), ptr(false))
+	check("b.example.com", "/", nil, nil)
+	check("c.example.com", "/", nil, ptr(false))
+	// The labels follow the order of precedence, so the routes are told apart by their match.
+	for key, r := range hosts["d.example.com"].Paths {
+		if strings.Contains(r.MatchExpr, "GET") {
+			check("d.example.com", key, ptr(false), nil)
+		} else {
+			check("d.example.com", key, nil, nil)
+		}
+	}
+	if len(hosts["d.example.com"].Paths) != 2 {
+		t.Errorf("d.example.com has %d routes, want 2", len(hosts["d.example.com"].Paths))
+	}
+
+	refused := st.routeSwitchRefused[types.NamespacedName{Namespace: "apps", Name: "bad"}]
+	if len(refused) != 1 || !strings.Contains(refused[0], "forwarded-for") {
+		t.Errorf("refused for bad is %q, want the forwarded-for annotation only", refused)
+	}
+	for _, name := range []string{"off", "on", "expr", "plain"} {
+		if got := st.routeSwitchRefused[types.NamespacedName{Namespace: "apps", Name: name}]; len(got) != 0 {
+			t.Errorf("route %s: refused %q, want none", name, got)
+		}
+	}
+}
+
+// The refusal reaches the HTTPRoute as an event when a proxy is reconciled.
+func TestProxyGateway_RouteSwitchRefusalIsAnEvent(t *testing.T) {
+	proxy := testProxy("edge", "edge")
+	rt := httpRoute("bad", []string{"c.example.com"}, to("app", prefix("/")))
+	rt.Annotations = map[string]string{"synapse.gen0sec.com/circuit-breaker": "maybe"}
+	gw := gateway("edge", "web", httpListener("http", 80, "c.example.com"))
+	gc := gwClass("edge", "edge", "edge")
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "app"}}
+	svc.Spec.ClusterIP = "10.0.0.1"
+	events := record.NewFakeRecorder(32)
+	r := &SynapseRouteReconciler{
+		Client: fake.NewClientBuilder().WithScheme(proxyTestScheme(t)).
+			WithObjects(proxy, &gc, &gw, &rt, svc, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}}, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "edge"}}).
+			WithStatusSubresource(&gwv1.GatewayClass{}, &gwv1.Gateway{}, &gwv1.HTTPRoute{}).Build(),
+		ClusterDomain: "cluster.local", GatewayAPI: true, Recorder: events,
+	}
+	mustReconcileRoutes(t, r, proxy)
+	found := false
+	for len(events.Events) > 0 {
+		if e := <-events.Events; strings.Contains(e, " InvalidRouteSetting ") && strings.Contains(e, "circuit-breaker") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("no InvalidRouteSetting event for the route")
+	}
+	if !strings.Contains(upstreamsOf(t, r, proxy), "c.example.com") {
+		t.Errorf("the route is not rendered:\n%s", upstreamsOf(t, r, proxy))
 	}
 }

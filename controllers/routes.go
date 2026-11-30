@@ -1202,18 +1202,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	if v, ok := get("disable-access-log"); ok {
 		s.disableAccessLog = parseBool(v)
 	}
-	for _, sw := range []struct {
-		key string
-		dst **bool
-	}{{"forwarded-for", &s.forwardedFor}, {"circuit-breaker", &s.circuitBreaker}} {
-		if v, ok := get(sw.key); ok {
-			if b := parseBool(v); b != nil {
-				*sw.dst = b
-			} else {
-				s.routeSwitchRefused = append(s.routeSwitchRefused, fmt.Sprintf("%s%s: %q", annPrefix, sw.key, v))
-			}
-		}
-	}
+	s.forwardedFor, s.circuitBreaker, s.routeSwitchRefused = parseRouteSwitches(ann)
 	if v, ok := get("connect-timeout"); ok {
 		s.connectTimeout = parseUint(v)
 	}
@@ -1591,4 +1580,22 @@ func defaultSNI(ns, svc, clusterDomain string) string {
 		return name
 	}
 	return ""
+}
+
+// parseRouteSwitches reads the forwarded-for and circuit-breaker annotations.
+// A value that is not true or false is left unset and returned in refused.
+func parseRouteSwitches(ann map[string]string) (forwardedFor, circuitBreaker *bool, refused []string) {
+	for _, sw := range []struct {
+		key string
+		dst **bool
+	}{{"forwarded-for", &forwardedFor}, {"circuit-breaker", &circuitBreaker}} {
+		if v, ok := ann[annPrefix+sw.key]; ok {
+			if b := parseBool(v); b != nil {
+				*sw.dst = b
+			} else {
+				refused = append(refused, fmt.Sprintf("%s%s: %q", annPrefix, sw.key, v))
+			}
+		}
+	}
+	return forwardedFor, circuitBreaker, refused
 }
