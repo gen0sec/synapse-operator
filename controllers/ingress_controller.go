@@ -407,6 +407,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		a.serverAliases = slices.DeleteFunc(a.serverAliases, func(alias string) bool { return !allowed(alias) })
 		r.reportRedirectCode(ctx, ing, a)
 		r.reportUpstreamTLS(ctx, ing, a)
+		r.reportRouteSwitches(ctx, ing, a)
 		r.reportHSTS(ing, a)
 		r.resolveUpstreamCA(ctx, m, ing, &a)
 		// spec.tls → project each Secret. Empty Hosts ⇒ the cert
@@ -840,6 +841,17 @@ func (r *IngressReconciler) reportUpstreamTLS(ctx context.Context, obj client.Ob
 			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
 		r.emit(obj, corev1.EventTypeWarning, "InvalidUpstreamTLS",
 			"annotation %s cannot be used; the route keeps the default", refused)
+	}
+}
+
+// reportRouteSwitches says which route-switch annotations of obj were refused.
+// The route keeps Synapse's default for each.
+func (r *IngressReconciler) reportRouteSwitches(ctx context.Context, obj client.Object, a annSettings) {
+	for _, refused := range a.routeSwitchRefused {
+		ctrl.LoggerFrom(ctx).Info("route switch annotation ignored",
+			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, "InvalidRouteSetting",
+			"annotation %s is not true or false; the route keeps the default", refused)
 	}
 }
 

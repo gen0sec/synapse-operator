@@ -91,8 +91,12 @@ type routeCfg struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
-	reqHeaders       []string
-	respHeaders      []string
+	// forwardedFor and circuitBreaker are the route's switches. Synapse's
+	// default is on; only false is written.
+	forwardedFor   *bool
+	circuitBreaker *bool
+	reqHeaders     []string
+	respHeaders    []string
 	// Headers the route adds a value to, as "Name: value" lines, and
 	// names of headers it removes.
 	reqAdd, respAdd       []string
@@ -125,8 +129,14 @@ type annSettings struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
-	reqHeaders       []string
-	respHeaders      []string
+	// forwardedFor and circuitBreaker are what forwarded-for and
+	// circuit-breaker say. routeSwitchRefused lists each value that is
+	// neither true nor false, as `key: "value"`.
+	forwardedFor       *bool
+	circuitBreaker     *bool
+	routeSwitchRefused []string
+	reqHeaders         []string
+	respHeaders        []string
 	// serverAliases are extra hostnames the route should also answer on,
 	// programmed under each alias with the same backend + settings (first-
 	// writer-wins on alias collisions, same as primary-host conflicts).
@@ -532,6 +542,8 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		forwardedFor:     a.forwardedFor,
+		circuitBreaker:   a.circuitBreaker,
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -876,6 +888,8 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		forwardedFor:     a.forwardedFor,
+		circuitBreaker:   a.circuitBreaker,
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -1188,6 +1202,18 @@ func parseAnnotations(ann map[string]string) annSettings {
 	if v, ok := get("disable-access-log"); ok {
 		s.disableAccessLog = parseBool(v)
 	}
+	for _, sw := range []struct {
+		key string
+		dst **bool
+	}{{"forwarded-for", &s.forwardedFor}, {"circuit-breaker", &s.circuitBreaker}} {
+		if v, ok := get(sw.key); ok {
+			if b := parseBool(v); b != nil {
+				*sw.dst = b
+			} else {
+				s.routeSwitchRefused = append(s.routeSwitchRefused, fmt.Sprintf("%s%s: %q", annPrefix, sw.key, v))
+			}
+		}
+	}
 	if v, ok := get("connect-timeout"); ok {
 		s.connectTimeout = parseUint(v)
 	}
@@ -1465,6 +1491,14 @@ func writeRouteV2(b *strings.Builder, rc *routeCfg) {
 	}
 	if rc.maxBodySize != nil {
 		fmt.Fprintf(b, "        max_body_size: %d\n", *rc.maxBodySize)
+	}
+	// Only false is written: the keys are unknown to a Synapse older than
+	// 0.8.10, and true is what it does without them.
+	if rc.forwardedFor != nil && !*rc.forwardedFor {
+		b.WriteString("        forwarded_for: false\n")
+	}
+	if rc.circuitBreaker != nil && !*rc.circuitBreaker {
+		b.WriteString("        circuit_breaker: false\n")
 	}
 	if rc.redirectStatus != nil && rc.redirectLocation != "" {
 		fmt.Fprintf(b, "        redirect:\n          status: %d\n          location: %q\n",
