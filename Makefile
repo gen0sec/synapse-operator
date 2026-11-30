@@ -1,4 +1,4 @@
-.PHONY: release help generate manifests verify-generated vet test e2e
+.PHONY: release help install build clean lint fmt generate manifests verify-generated vet test e2e
 
 # Matches the k8s.io libraries in go.mod.
 CONTROLLER_TOOLS_VERSION ?= v0.22.0
@@ -13,6 +13,11 @@ TAG_MSG := $(if $(MESSAGE),operator v$(VERSION): $(MESSAGE),operator v$(VERSION)
 help:
 	@echo "Available targets:"
 	@echo "  release VERSION=x.y.z [MESSAGE=\"...\"] - Release operator: commit, tag v*, and push"
+	@echo "  install                                 - Download the Go modules and fetch controller-gen"
+	@echo "  build                                   - Build every package (go build ./...)"
+	@echo "  clean                                   - Remove Go build artifacts (go clean ./...)"
+	@echo "  lint                                    - Run what CI checks: go.mod tidy, vet, generated files"
+	@echo "  fmt                                     - Format the Go sources with gofmt (CI does not check formatting)"
 	@echo "  generate                                - Regenerate deepcopy code for the API types"
 	@echo "  manifests                               - Regenerate the CRDs in config/crd/bases"
 	@echo "  verify-generated                        - Fail if generated files are out of date"
@@ -52,6 +57,27 @@ verify-generated: generate manifests
 		echo "Generated files are out of date: run 'make generate manifests' and commit the result."; \
 		exit 1; \
 	fi
+
+install:
+	go mod download
+	$(CONTROLLER_GEN) --version
+
+build:
+	go build ./...
+
+clean:
+	go clean ./...
+
+# The same steps, in the same order, as the lint job in .github/workflows/build.yaml.
+lint:
+	go mod tidy
+	git diff --exit-code -- go.mod go.sum
+	$(MAKE) vet
+	$(MAKE) verify-generated
+
+# CI does not check formatting; this only rewrites the files.
+fmt:
+	gofmt -w .
 
 # With the e2e tag as well, so that the end-to-end test is at least compiled.
 vet:
