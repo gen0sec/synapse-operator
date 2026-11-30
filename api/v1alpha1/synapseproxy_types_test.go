@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"synapse-operator/api/v1alpha1"
@@ -680,6 +681,41 @@ func TestSynapseProxy_HSTS(t *testing.T) {
 			err := create(h)
 			if err == nil || !apierrors.IsInvalid(err) {
 				t.Errorf("got %v, want an Invalid error", err)
+			}
+		})
+	}
+}
+
+// routeDefaults keeps an explicit true apart from an unset field, and each
+// field apart from the other.
+func TestSynapseProxy_RouteDefaults(t *testing.T) {
+	cases := map[string]*v1alpha1.RouteDefaultsSpec{
+		"forwardedFor false":     {ForwardedFor: ptr.To(false)},
+		"circuitBreaker false":   {CircuitBreaker: ptr.To(false)},
+		"both false":             {ForwardedFor: ptr.To(false), CircuitBreaker: ptr.To(false)},
+		"explicit true is kept":  {ForwardedFor: ptr.To(true), CircuitBreaker: ptr.To(true)},
+		"an empty routeDefaults": {},
+		"one on and one off":     {ForwardedFor: ptr.To(true), CircuitBreaker: ptr.To(false)},
+	}
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.RouteDefaults = want
+			if err := k8s.Create(context.Background(), p); err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			defer func() { _ = k8s.Delete(context.Background(), p) }()
+			var got v1alpha1.SynapseProxy
+			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+				t.Fatal(err)
+			}
+			g := got.Spec.RouteDefaults
+			if g == nil {
+				t.Fatal("routeDefaults was not stored")
+			}
+			same := func(a, b *bool) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+			if !same(g.ForwardedFor, want.ForwardedFor) || !same(g.CircuitBreaker, want.CircuitBreaker) {
+				t.Errorf("stored %+v, want %+v", g, want)
 			}
 		})
 	}

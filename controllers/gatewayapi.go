@@ -1210,7 +1210,8 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 	changes := func(rc *routeCfg, mt gwMatch) {
 		rc.reqAdd, rc.reqRemove = mt.headers.reqAdd, mt.headers.reqRemove
 		rc.respAdd, rc.respRemove = mt.headers.respAdd, mt.headers.respRemove
-		rc.forwardedFor, rc.circuitBreaker = mt.forwardedFor, mt.circuitBreaker
+		rc.forwardedFor = withDefault(mt.forwardedFor, m.defaultForwardedFor)
+		rc.circuitBreaker = withDefault(mt.circuitBreaker, m.defaultCircuitBreaker)
 	}
 	for _, host := range sortedKeys(byHost) {
 		ms := byHost[host]

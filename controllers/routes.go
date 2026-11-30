@@ -220,7 +220,10 @@ type renderModel struct {
 	// passthroughHosts maps SNI → upstream "addr:port". FIRST-WRITER-WINS
 	// against both terminate hosts in `hosts` and other passthrough entries.
 	passthroughHosts map[string]string
-	sticky           bool
+	// defaultForwardedFor and defaultCircuitBreaker are the proxy-wide
+	// switches, for a route that does not say its own. nil ⇒ none.
+	defaultForwardedFor, defaultCircuitBreaker *bool
+	sticky                                     bool
 	// stickySecretFile is where the proxy mounts the signing key for sticky
 	// sessions. Empty, there is none and sticky sessions are not written.
 	stickySecretFile string
@@ -542,8 +545,8 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
-		forwardedFor:     a.forwardedFor,
-		circuitBreaker:   a.circuitBreaker,
+		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
+		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -888,8 +891,8 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
-		forwardedFor:     a.forwardedFor,
-		circuitBreaker:   a.circuitBreaker,
+		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
+		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -921,10 +924,12 @@ func (m *renderModel) addExprRoute(host, label, expr string, servers []backend, 
 		return false
 	}
 	m.hosts[host][label] = &routeCfg{
-		servers:     servers,
-		reqHeaders:  slices.Clone(extraReq),
-		respHeaders: slices.Clone(extraResp),
-		matchExpr:   expr,
+		servers:        servers,
+		reqHeaders:     slices.Clone(extraReq),
+		respHeaders:    slices.Clone(extraResp),
+		matchExpr:      expr,
+		forwardedFor:   m.defaultForwardedFor,
+		circuitBreaker: m.defaultCircuitBreaker,
 	}
 	return true
 }
@@ -1580,6 +1585,14 @@ func defaultSNI(ns, svc, clusterDomain string) string {
 		return name
 	}
 	return ""
+}
+
+// withDefault is what a route says of a switch, or else what the proxy says.
+func withDefault(own, proxy *bool) *bool {
+	if own != nil {
+		return own
+	}
+	return proxy
 }
 
 // parseRouteSwitches reads the forwarded-for and circuit-breaker annotations.

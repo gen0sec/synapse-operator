@@ -121,6 +121,9 @@ type IngressReconciler struct {
 	DefaultUpstreamTLS *DefaultUpstreamTLS
 	// DefaultHSTS is the proxy-wide hsts. nil ⇒ none.
 	DefaultHSTS *DefaultHSTS
+	// DefaultForwardedFor and DefaultCircuitBreaker are the proxy-wide route
+	// switches. nil ⇒ none.
+	DefaultForwardedFor, DefaultCircuitBreaker *bool
 	// Clock is where "now" comes from. nil ⇒ time.Now.
 	Clock func() time.Time
 
@@ -325,6 +328,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 	// the CAs of the routes count after it.
 	r.resolveDefaultUpstreamTLS(ctx, m)
 	r.resolveDefaultHSTS(m)
+	m.defaultForwardedFor, m.defaultCircuitBreaker = r.DefaultForwardedFor, r.DefaultCircuitBreaker
 
 	// Deterministic source order: Ingresses sorted by ns/name and
 	// processed BEFORE HTTPRoutes (first-writer-wins in addRoute), so

@@ -130,6 +130,9 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if h := proxy.Spec.HSTS; h != nil {
 		render.DefaultHSTS = &DefaultHSTS{MaxAgeSeconds: h.MaxAgeSeconds, IncludeSubdomains: h.IncludeSubdomains, Preload: h.Preload}
 	}
+	if d := proxy.Spec.RouteDefaults; d != nil {
+		render.DefaultForwardedFor, render.DefaultCircuitBreaker = d.ForwardedFor, d.CircuitBreaker
+	}
 	var (
 		gatewayIn     gatewayInputs
 		gatewayStatus gatewayStatuses
