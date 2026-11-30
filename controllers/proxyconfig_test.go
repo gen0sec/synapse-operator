@@ -853,6 +853,8 @@ func TestRenderProxyConfig_Server(t *testing.T) {
 			want: map[string]string{"threads": "1024"}},
 		{name: "a request whose milli value overflows is capped", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("9223372036854775", "")},
 			want: map[string]string{"threads": "1024"}},
+		{name: "a request of the largest int64 is capped", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("9223372036854775807", "")},
+			want: map[string]string{"threads": "1024"}},
 		{name: "a request of 1e19 is capped", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("10000000000000000000", "")},
 			want: map[string]string{"threads": "1024"}},
 		{name: "a request with a limit renders nothing", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("1500m", "2")}, want: map[string]string{}},

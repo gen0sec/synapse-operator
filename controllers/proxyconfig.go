@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/yaml"
@@ -269,8 +270,11 @@ func serverThreads(spec *synapsev1alpha1.SynapseProxySpec) (any, bool) {
 	if !ok || request.Sign() <= 0 {
 		return nil, false
 	}
-	// Value rounds up and saturates; MilliValue would wrap on a huge request.
-	return min(max(request.Value(), 1), maxServerThreads), true
+	// Compare first: Value and MilliValue wrap on a request beyond int64.
+	if request.Cmp(*resource.NewQuantity(maxServerThreads, resource.DecimalSI)) >= 0 {
+		return int64(maxServerThreads), true
+	}
+	return max(request.Value(), 1), true
 }
 
 func rawConfigBytes(spec *synapsev1alpha1.SynapseProxySpec) []byte {
