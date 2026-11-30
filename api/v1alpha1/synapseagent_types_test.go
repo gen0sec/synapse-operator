@@ -237,6 +237,27 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 		{"65 exclude tags",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.ExcludeTags = manyTags(65) },
 			"spec.excludeTags"},
+		{"a snippet without flowByAxon",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = &v1alpha1.AgentSnippet{} },
+			"spec.snippet.flowByAxon"},
+		{"a snippet phase with an empty ConfigMap name",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("", "a.lua") },
+			"spec.snippet.flowByAxon.configMapRef.name"},
+		{"a snippet phase with no keys",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips") },
+			"spec.snippet.flowByAxon.keys"},
+		{"17 snippet keys",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", manyTags(17)...) },
+			"spec.snippet.flowByAxon.keys"},
+		{"an empty snippet key",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", "") },
+			"spec.snippet.flowByAxon.keys"},
+		{"a 254-character snippet key",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", strings.Repeat("k", 254)) },
+			"spec.snippet.flowByAxon.keys"},
+		{"a duplicate snippet key",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", "a.lua", "a.lua") },
+			"Duplicate value"},
 		{"a config that is not an object",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Config = &runtime.RawExtension{Raw: []byte(`"mode: agent"`)} },
 			"spec.config"},
@@ -574,4 +595,18 @@ func TestSynapseAgent_AcceptsCaptureObserver(t *testing.T) {
 			mustCreateAgent(t, a)
 		})
 	}
+}
+
+func snippetOf(configMap string, keys ...string) *v1alpha1.AgentSnippet {
+	return &v1alpha1.AgentSnippet{FlowByAxon: v1alpha1.SnippetPhase{
+		ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap},
+		Keys:         keys,
+	}}
+}
+
+func TestSynapseAgent_AcceptsSnippet(t *testing.T) {
+	a := validAgent()
+	a.Spec.Snippet = snippetOf("snips", manyTags(15)...)
+	a.Spec.Snippet.FlowByAxon.Keys = append(a.Spec.Snippet.FlowByAxon.Keys, strings.Repeat("k", 253))
+	mustCreateAgent(t, a)
 }

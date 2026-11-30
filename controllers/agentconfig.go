@@ -54,6 +54,9 @@ type AgentConfigInput struct {
 	// RuleFiles are the names of the rule files the controller copied into
 	// the config Secret, in the order they load.
 	RuleFiles []string
+	// SnippetFiles are the names of the snippet files of spec.snippet, in
+	// run order. They are required when spec.snippet is set.
+	SnippetFiles []string
 }
 
 // AgentConfigOutput is a rendered config.yaml. It can carry the platform API
@@ -149,6 +152,21 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
 			{"platform.policy_edges.enabled", "use spec.platform.policyEdges.enabled, or remove it from spec.platform"},
 		}, raw, specPath.Child("config"))...)
+	}
+
+	// Like policy_edges, owned only while the typed field is set: with
+	// spec.snippet unset a raw snippet block is passed through.
+	if spec.Snippet != nil {
+		const hint = "use spec.snippet.flowByAxon, or remove spec.snippet"
+		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+			{"snippet.enabled", hint},
+			{"snippet.flow_by_axon.file", hint},
+			{"snippet.flow_by_axon.files", hint},
+			{"snippet.flow_by_axon.block", hint},
+		}, raw, specPath.Child("config"))...)
+		if len(in.SnippetFiles) == 0 {
+			errs = append(errs, field.Invalid(specPath.Child("snippet", "flowByAxon"), "<keys>", "no snippet files were resolved"))
+		}
 	}
 
 	observer := agentObserverSettings(spec.Capture)
@@ -263,6 +281,14 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 	}
 	if len(spec.ExcludeTags) > 0 {
 		setConfig(cfg, "exclude_tags", slices.Clone(spec.ExcludeTags))
+	}
+	if spec.Snippet != nil {
+		paths := make([]string, len(in.SnippetFiles))
+		for i, name := range in.SnippetFiles {
+			paths[i] = agentConfigDir + "/" + name
+		}
+		setConfig(cfg, "snippet.enabled", true)
+		setConfig(cfg, "snippet.flow_by_axon.files", paths)
 	}
 	// Defaults come last, so they see the merged raw config and every typed
 	// field. Only a feed the typed fields turn on gets any.

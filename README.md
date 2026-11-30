@@ -454,6 +454,26 @@ spec:
 - **A source the operator cannot read changes nothing that runs.** `ConfigValid` is false with `RulesSourceNotFound` (a missing ConfigMap or Secret), `RulesKeyNotFound` (a named key that is absent), `RulesSourceInvalid` or `RulesTooLarge`.
 - **The operator needs `get`, `list` and `watch` on ConfigMaps.** `config/agent-controller/rbac.yaml` grants it.
 
+### Lua snippets
+
+`spec.snippet.flowByAxon` runs Lua snippets in Synapse's flow phase. It names a ConfigMap in the agent's namespace and 1 to 16 keys of it, in run order.
+
+```yaml
+spec:
+  snippet:
+    flowByAxon:
+      configMapRef: {name: flow-snippets}
+      keys: [enrich.lua, limit.lua]
+```
+
+- **The operator copies the files into the config Secret.** It renders `snippet.enabled: true` and `snippet.flow_by_axon.files`. Each file is `/etc/synapse/config/axon.flow.<i>.<key>.<hash>.lua`. The hash is of the content.
+- **An edit rolls the pods.** The name changes, so `config.yaml` changes, and so does the restart hash. Synapse reads the files at start.
+- **`spec.config.snippet` still passes through,** for `required`, `hot_reload`, limits and the rest. While `spec.snippet` is set, `snippet.enabled` and `snippet.flow_by_axon.file`, `files` and `block` are refused there with `ConfigValid` false. With `spec.snippet` unset, nothing is owned.
+- **A file is at most 256 KiB,** and the config Secret holds everything under 1,000,000 bytes.
+- **A source the operator cannot read changes nothing that runs.** `ConfigValid` is false with `SnippetSourceNotFound`, `SnippetKeyNotFound` or `SnippetTooLarge`. The DaemonSet stays as it was.
+- **Fail open, unless `required`.** A file Synapse cannot compile or vets as unsafe is logged, and the agent runs with no snippets. With `spec.config.snippet.required: true` the agent fails to start. On a rolling update that stalls the roll on the first node, and the other nodes keep the old pods.
+- **The files pass Synapse's vetting.** A mounted Secret file is owned by root and is not world-writable.
+
 ### EVE log
 
 `spec.logging.eve` turns on Synapse's EVE log: alert, http and stats events as JSON lines. It is off unless `enabled` is true. `spec.config.logging.eve_log` is refused.

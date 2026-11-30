@@ -159,15 +159,20 @@ func ruleBytes(files []agentRuleFile) int {
 }
 
 // checkAgentSecretSize is for after the render. The API server caps the sum
-// of a Secret's values at 1 MiB, and config.yaml, which lists every rule
-// file, is one of them.
-func checkAgentSecretSize(config []byte, files []agentRuleFile) (reason, message string) {
-	rules := ruleBytes(files)
-	if len(config)+rules <= agentSecretLimit {
+// of a Secret's values at 1 MiB, and config.yaml, which lists every rule and
+// snippet file, is one of them.
+func checkAgentSecretSize(config []byte, rules, snippets []agentRuleFile) (reason, message string) {
+	ruleSize, snippetSize := ruleBytes(rules), ruleBytes(snippets)
+	total := len(config) + ruleSize + snippetSize
+	if total <= agentSecretLimit {
 		return "", ""
 	}
-	return ReasonRulesTooLarge, fmt.Sprintf("spec.ids.rules: the config.yaml (%d bytes) and the rule files (%d bytes) add up to %d bytes, over the limit of %d bytes for the Secret that holds them",
-		len(config), rules, len(config)+rules, agentSecretLimit)
+	if len(snippets) == 0 {
+		return ReasonRulesTooLarge, fmt.Sprintf("spec.ids.rules: the config.yaml (%d bytes) and the rule files (%d bytes) add up to %d bytes, over the limit of %d bytes for the Secret that holds them",
+			len(config), ruleSize, total, agentSecretLimit)
+	}
+	return ReasonSnippetTooLarge, fmt.Sprintf("spec.snippet: the config.yaml (%d bytes), the rule files (%d bytes) and the snippet files (%d bytes) add up to %d bytes, over the limit of %d bytes for the Secret that holds them",
+		len(config), ruleSize, snippetSize, total, agentSecretLimit)
 }
 
 // agentRuleFileNames lists the names of files, for the render.

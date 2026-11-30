@@ -159,6 +159,13 @@ type SynapseAgentSpec struct {
 	// +optional
 	IDS *AgentIDSSpec `json:"ids,omitempty"`
 
+	// Snippet runs Lua snippets from a ConfigMap in the flow phase. A snippet
+	// Synapse cannot load is logged, and Synapse runs without snippets. Set
+	// snippet.required in spec.config to make that a failed start instead.
+	//
+	// +optional
+	Snippet *AgentSnippet `json:"snippet,omitempty"`
+
 	// Config holds Synapse settings the fields above do not model, in the
 	// shape of Synapse's own configuration file. A key that a field above or
 	// the operator itself sets is refused, not overridden.
