@@ -243,6 +243,18 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"threads of a string that is not auto",
 			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("x")) },
 			"spec.server.threads"},
+		{"threads of the string \"0\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("0")) },
+			"spec.server.threads"},
+		{"threads of the string \"8\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("8")) },
+			"spec.server.threads"},
+		{"threads of the string \"AUTO\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("AUTO")) },
+			"spec.server.threads"},
+		{"threads of the string \" auto\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString(" auto")) },
+			"spec.server.threads"},
 		{"an upstreamKeepalivePoolSize of 0",
 			func(p *v1alpha1.SynapseProxy) {
 				n := int32(0)

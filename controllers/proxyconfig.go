@@ -269,8 +269,8 @@ func serverThreads(spec *synapsev1alpha1.SynapseProxySpec) (any, bool) {
 	if !ok || request.Sign() <= 0 {
 		return nil, false
 	}
-	threads := (request.MilliValue() + 999) / 1000
-	return min(threads, maxServerThreads), true
+	// Value rounds up and saturates; MilliValue would wrap on a huge request.
+	return min(max(request.Value(), 1), maxServerThreads), true
 }
 
 func rawConfigBytes(spec *synapsev1alpha1.SynapseProxySpec) []byte {
