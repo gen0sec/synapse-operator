@@ -207,6 +207,36 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 				a.Spec.Capture = &v1alpha1.AgentCaptureSpec{ObserveInterfaces: []string{""}}
 			},
 			"spec.capture.observeInterfaces"},
+		{"an uppercase tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"Web"} },
+			"spec.tags"},
+		{"a tag with a space",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"a b"} },
+			"spec.tags"},
+		{"a bare star tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"*"} },
+			"spec.tags"},
+		{"a double star tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"web**"} },
+			"spec.tags"},
+		{"a 65-character tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{strings.Repeat("a", 65)} },
+			"spec.tags"},
+		{"a 65-character selector stem",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{strings.Repeat("a", 65) + "*"} },
+			"spec.tags"},
+		{"65 tags",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = manyTags(65) },
+			"spec.tags"},
+		{"a duplicate tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"web", "web"} },
+			"Duplicate value"},
+		{"an invalid exclude tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.ExcludeTags = []string{"Web"} },
+			"spec.excludeTags"},
+		{"65 exclude tags",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.ExcludeTags = manyTags(65) },
+			"spec.excludeTags"},
 		{"a config that is not an object",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Config = &runtime.RawExtension{Raw: []byte(`"mode: agent"`)} },
 			"spec.config"},
@@ -237,6 +267,21 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 
 func eveLogging(e v1alpha1.EveLogSpec) *v1alpha1.AgentLoggingSpec {
 	return &v1alpha1.AgentLoggingSpec{Eve: &e}
+}
+
+func manyTags(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("t%d", i)
+	}
+	return out
+}
+
+func TestSynapseAgent_AcceptsTags(t *testing.T) {
+	a := validAgent()
+	a.Spec.Tags = append(manyTags(63), "web-*")
+	a.Spec.ExcludeTags = []string{"a", "x_y-9", "prefix-*", strings.Repeat("a", 64), strings.Repeat("b", 64) + "*"}
+	mustCreateAgent(t, a)
 }
 
 // The Go type always sends enabled, so a missing one needs raw JSON.

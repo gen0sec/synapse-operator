@@ -91,6 +91,8 @@ var agentOwnedConfigKeys = []ownedConfigKey{
 	{"ids.enabled", "use spec.ids.enabled"},
 	{"ids.enforce_block", "use spec.ids.enforceBlock"},
 	{"ids.address_vars.HOME_NET", "use spec.ids.homeNet"},
+	{"tags", "use spec.tags"},
+	{"exclude_tags", "use spec.excludeTags"},
 }
 
 // agentPlatformAPIURL is the base url of the identity and policy-edges feeds.
@@ -255,6 +257,12 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 	// false would otherwise turn the feed on.
 	if p := spec.Platform; p != nil && p.PolicyEdges != nil && p.PolicyEdges.Enabled != nil {
 		setConfig(cfg, "platform.policy_edges.enabled", *p.PolicyEdges.Enabled)
+	}
+	if len(spec.Tags) > 0 {
+		setConfig(cfg, "tags", slices.Clone(spec.Tags))
+	}
+	if len(spec.ExcludeTags) > 0 {
+		setConfig(cfg, "exclude_tags", slices.Clone(spec.ExcludeTags))
 	}
 	// Defaults come last, so they see the merged raw config and every typed
 	// field. Only a feed the typed fields turn on gets any.
