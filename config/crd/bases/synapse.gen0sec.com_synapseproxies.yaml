@@ -1268,6 +1268,47 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              server:
+                description: Server tunes the embedded pingora server.
+                properties:
+                  listenerTasksPerFD:
+                    description: |-
+                      ListenerTasksPerFD is how many accept tasks run per listening socket.
+                      Unset leaves Synapse's default (1).
+                    format: int32
+                    maximum: 64
+                    minimum: 1
+                    type: integer
+                  threads:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      Threads is how many request threads the listening service runs: an
+                      integer from 1 to 1024, or "auto" for the CPUs available to the
+                      process, which follows the container's CPU limit. A value above the CPU
+                      count is allowed; Synapse warns. Unset: when the container requests CPU
+                      and sets no CPU limit, the operator renders the request rounded up
+                      (500m gives 1); otherwise nothing is rendered and Synapse uses "auto".
+                    x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: threads must be an integer from 1 to 1024, or "auto"
+                      rule: 'type(self) == int ? (self >= 1 && self <= 1024) : self
+                        == ''auto'''
+                  upstreamKeepalivePoolSize:
+                    description: |-
+                      UpstreamKeepalivePoolSize is how many idle upstream connections are
+                      kept for reuse. Unset leaves Synapse's default (128).
+                    format: int32
+                    maximum: 65536
+                    minimum: 1
+                    type: integer
+                  workStealing:
+                    description: |-
+                      WorkStealing lets a service thread run the tasks of another. Unset
+                      leaves Synapse's default (true).
+                    type: boolean
+                type: object
               service:
                 description: |-
                   Service describes the Service in front of the proxy. Its ports follow
