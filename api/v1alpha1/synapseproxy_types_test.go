@@ -765,6 +765,35 @@ func proxySnippetOf(configMap string, keys ...string) *v1alpha1.SnippetPhase {
 	return &v1alpha1.SnippetPhase{ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap}, Keys: keys}
 }
 
+func withFilters(p *v1alpha1.SnippetPhase) *v1alpha1.SnippetPhase {
+	p.Filters = map[string]v1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
+	return p
+}
+
+func withInstructionLimit(p *v1alpha1.SnippetPhase, n int64) *v1alpha1.SnippetPhase {
+	p.InstructionLimit = &n
+	return p
+}
+
+func TestSynapseProxy_AcceptsSnippetSettings(t *testing.T) {
+	p := validProxy()
+	access, flow := proxySnippetOf("snips", "a.lua"), proxySnippetOf("snips", "f.lua")
+	access.InstructionLimit, access.DeadlineMs, access.AllowBlock = ptr.To(int64(1)), ptr.To(int64(0)), ptr.To(false)
+	flow.Filters = map[string]v1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
+	p.Spec.Snippet = &v1alpha1.ProxySnippet{AccessByAxon: access, FlowByAxon: flow}
+	p.Spec.Snippet.Required, p.Spec.Snippet.MemoryLimitMB = ptr.To(true), ptr.To(int64(32))
+	p.Spec.Snippet.SharedDicts = []v1alpha1.SharedDict{{Name: "seen", Entries: 10}}
+	want := p.Spec.Snippet.DeepCopy()
+	mustCreate(t, p)
+	var got v1alpha1.SynapseProxy
+	if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Spec.Snippet, want) {
+		t.Errorf("spec.snippet did not round-trip:\n got %+v\nwant %+v", got.Spec.Snippet, want)
+	}
+}
+
 func TestSynapseProxy_AcceptsSnippet(t *testing.T) {
 	for name, snippet := range map[string]*v1alpha1.ProxySnippet{
 		"both phases": {AccessByAxon: proxySnippetOf("snips", "a.lua"), FlowByAxon: proxySnippetOf("snips", "f.lua")},
@@ -798,6 +827,11 @@ func TestSynapseProxy_RejectsSnippet(t *testing.T) {
 		{"a flow phase with no ConfigMap name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("", "a.lua")}, "spec.snippet.flowByAxon.configMapRef.name"},
 		{"17 access keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips", manyTags(17)...)}, "spec.snippet.accessByAxon.keys"},
 		{"a duplicate flow key", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "a.lua", "a.lua")}, "Duplicate value"},
+		{"filters under the access phase", &v1alpha1.ProxySnippet{AccessByAxon: withFilters(proxySnippetOf("snips", "a.lua"))}, "filters are not supported under accessByAxon"},
+		{"a zero access instruction limit", &v1alpha1.ProxySnippet{AccessByAxon: withInstructionLimit(proxySnippetOf("snips", "a.lua"), 0)}, "spec.snippet.accessByAxon.instructionLimit"},
+		{"a zero memory limit", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "f.lua"), SnippetSettings: v1alpha1.SnippetSettings{MemoryLimitMB: ptr.To(int64(0))}}, "spec.snippet.memoryLimitMB"},
+		{"a reserved shared dict name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "f.lua"), SnippetSettings: v1alpha1.SnippetSettings{SharedDicts: []v1alpha1.SharedDict{{Name: "axon_x", Entries: 1}}}}, "axon_"},
+		{"two shared dicts of one name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "f.lua"), SnippetSettings: v1alpha1.SnippetSettings{SharedDicts: []v1alpha1.SharedDict{{Name: "x", Entries: 1}, {Name: "x", Entries: 2}}}}, "Duplicate value"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := validProxy()

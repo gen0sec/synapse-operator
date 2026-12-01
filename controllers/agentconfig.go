@@ -164,6 +164,9 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 			{"snippet.flow_by_axon.files", hint},
 			{"snippet.flow_by_axon.block", hint},
 		}, raw, specPath.Child("config"))...)
+		errs = append(errs, checkOwnedConfigKeysIn(snippetSettingKeys(
+			snippetSettings(spec.Snippet.SnippetSettings, nil, &spec.Snippet.FlowByAxon), "use spec.snippet, or remove the key"),
+			raw, specPath.Child("config"))...)
 		if len(in.SnippetFiles) == 0 {
 			errs = append(errs, field.Invalid(specPath.Child("snippet", "flowByAxon"), "<keys>", "no snippet files were resolved"))
 		}
@@ -289,6 +292,7 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 		}
 		setConfig(cfg, "snippet.enabled", true)
 		setConfig(cfg, "snippet.flow_by_axon.files", paths)
+		setSnippetSettings(cfg, snippetSettings(spec.Snippet.SnippetSettings, nil, &spec.Snippet.FlowByAxon))
 	}
 	// Defaults come last, so they see the merged raw config and every typed
 	// field. Only a feed the typed fields turn on gets any.
