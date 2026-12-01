@@ -508,12 +508,65 @@ When `ids.enabled` is false, every change rolls, since no IDS worker would reloa
 
 The hot swap runs only in the XDP IDS worker. Under AF_PACKET, a hot change never reaches a running pod. It takes effect at the next restart, including a HOME_NET change, which also feeds the never-ban guard. Restart it yourself: `kubectl -n <ns> rollout restart daemonset/<name>`.
 
+### East-west visibility
+
+East-west visibility shows which workload talks to which inside the cluster. Two halves make it work. The operator's producers build the cluster's identity and declared-edge data and upload it. The agent downloads that data and observes pod traffic.
+
+**The producers.** `--identity-producer` uploads a workload-identity MMDB (pod IP to workload, namespace and app). `--edge-producer` compiles the cluster's NetworkPolicy into a declared-edge allow-list and uploads it. Both are off by default and compose with the other modes. The default install runs them in their own Deployment, `synapse-operator-producers` (`config/manager-producers.yaml`).
+
+- **Both read the API key from `SYNAPSE_API_KEY`.** The key MUST hold the `identity:write` scope. The agent's key, `spec.platform.apiKeySecretRef`, MUST hold `identity:read`.
+- **A producer without a key starts, logs once and stays idle.** It reads the key at start, so creating the Secret later changes nothing until the producers restart: `kubectl -n synapse-os rollout restart deployment/synapse-operator-producers`.
+- **`--download-api-url`** is the base URL they upload to. It defaults to `https://api.gen0sec.com/v1`, the same URL the agent downloads from. If you change it, the agent MUST download from the same place: set `platform.identity.url` and `platform.policy_edges.url` in `spec.config`.
+
+**The cluster id.** Several clusters in one workspace overwrite each other's data unless each has its own id. `--cluster-id` (or the `SYNAPSE_CLUSTER_ID` variable, which a given flag beats, an empty flag included) scopes the uploads of the producers. Empty is the shared path. An id with a control character is refused at start.
+
+- The agent MUST read the same id. `spec.platform.identity.cluster` sets it. Left empty on an agent with `spec.platform.identity.enabled: true`, it takes the operator's id.
+- The id is part of the upload path. With different ids, the agent downloads another path than the producers fill. The `ClusterIDMatches` condition reports it.
+
+**What the agent downloads.** With `spec.platform.identity.enabled: true`, the operator fills in the feed's settings unless `spec.config` has them:
+
+| Key | Default |
+|---|---|
+| `platform.identity.url` | `https://api.gen0sec.com/v1` |
+| `platform.identity.path` | `/var/lib/synapse/identity.mmdb` |
+| `platform.policy_edges.url` | `https://api.gen0sec.com/v1` |
+| `platform.policy_edges.path` | `/var/lib/synapse/policy-edges.txt` |
+
+The two `policy_edges` defaults apply only when `spec.platform.policyEdges.enabled` is also `true`. A raw value in `spec.config` is kept. A raw `""` leaves the key out: with no `url` nothing is downloaded, and with no `path` the feed does not load. Synapse starts a feed only with a platform API key.
+
+**The observer.** `spec.capture.cni` fills in the observer for a CNI, and the typed `observe*` fields replace single values:
+
+| `cni` | `observe_interfaces` | `observe_egress_interfaces` | `observe_mode` | `observe_pod_veths` |
+|---|---|---|---|---|
+| `cilium` | `[cilium_vxlan]` | `[auto]` | `tcx` | not written |
+| `bridge` | `[cni0]` | `[auto]` | `tcx` | `true` |
+| `none` or empty | not written | not written | not written | not written |
+
+- `cilium` fits Cilium's default VXLAN tunnel mode only. With native routing or Geneve, leave `cni` unset and set `spec.capture.observeInterfaces` (for example `cilium_geneve`). `bridge` fits flannel, kindnet and other veth-bridge CNIs.
+- `spec.capture.observeInterfaces`, `observeEgressInterfaces`, `observeMode` and `observePodVeths` each replace the preset's value for their key. A raw `capture.observe_*` key in `spec.config` is refused when the preset or a typed field also writes it.
+- The `tcx` observer needs Linux 6.6 or newer, and a non-empty `observe_interfaces`. `observePodVeths` does not replace it.
+- With `observeMode: af_packet`, the agent taps only the first `observeInterfaces` entry. It ignores `observeEgressInterfaces` and `observePodVeths`.
+- The observer sees only the node's interfaces. With `spec.hostNetwork: false` it observes nothing.
+
+**Passthrough only.** These have no typed field. Set them in `spec.config`, in Synapse's own shape:
+
+- `platform.identity.url`, `.path`, `.headers` and `.refresh_secs`.
+- `platform.policy_edges.url`, `.path` and the other keys beside `enabled`.
+- `platform.service_graph`, Synapse's upload of the observed edges. Synapse leaves it off.
+- Every `capture` key except the four `observe_*` keys above.
+
+Keys with a typed field are refused in `spec.config`: `platform.identity.enabled`, `platform.identity.cluster`, `platform.policy_edges.enabled` (when `spec.platform.policyEdges.enabled` is set) and the `observe_*` keys the preset or a typed field writes.
+
+**Checking it.** Two advisory conditions say whether the setup is sound. Neither touches `Ready`, and neither looks at what Synapse does at run time. Both are absent unless `spec.platform.identity.enabled` is `true`. See Status for the reasons.
+
 ### Status
 
 | Condition | Meaning |
 |---|---|
 | `ConfigValid` | `True` (`Rendered`) when the spec renders to a Synapse configuration. `False` carries `InvalidConfig` (a refused key, an entry that is not an address, bad text), `InvalidVolumes` (a volume or mount the operator refuses), `SecretNotFound` or `SecretKeyNotFound` (the API-key reference), `RulesSourceNotFound`, `RulesKeyNotFound`, `RulesSourceInvalid` or `RulesTooLarge` (`spec.ids.rules`) |
 | `Ready` | The DaemonSet runs the spec as it is written |
+| `ClusterIDMatches` | Advisory. Present only with `spec.platform.identity.enabled: true`, and only when a cluster id is in play. `True` with `Matches` (`spec.platform.identity.cluster` equals the operator's id) or `FromOperator` (the agent takes the operator's id). `False` with `Mismatch`: the two differ, or the agent sets an id and the operator has none, so the producers upload to another path than the agent reads. Never touches `Ready` |
+| `EastWestObserved` | Advisory. Present only with `spec.platform.identity.enabled: true`. `True` with `Observing`: the rendered configuration names a non-blank `capture.observe_interfaces` entry. `False` with `NothingObserved`: `spec.hostNetwork` is `false`, `capture.enabled` is `false`, or `observe_interfaces` is empty. The message says what to change. It reads the rendered configuration, not the node. Never touches `Ready` |
 
 Reasons of `Ready`:
 
