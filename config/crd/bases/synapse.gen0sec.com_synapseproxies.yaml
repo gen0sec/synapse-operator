@@ -1381,6 +1381,11 @@ spec:
                       AccessByAxon is the snippets that run on every request, before it is
                       routed.
                     properties:
+                      allowBlock:
+                        description: |-
+                          AllowBlock lets a snippet of this phase enforce a block verdict. Unset,
+                          a block is recorded as a log entry and never enforced.
+                        type: boolean
                       configMapRef:
                         description: |-
                           ConfigMapRef names the ConfigMap, in the namespace of the resource,
@@ -1393,6 +1398,28 @@ spec:
                         required:
                         - name
                         type: object
+                      deadlineMs:
+                        description: |-
+                          DeadlineMs is the wall-clock budget of one call, in milliseconds. Unset,
+                          the phase takes spec.snippet.deadlineMs, else its own default.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      filters:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          Filters names wirefilter expressions that a flow snippet asks for with
+                          axon.filter(name). The flow phase only: Synapse refuses them under
+                          accessByAxon.
+                        type: object
+                      instructionLimit:
+                        description: |-
+                          InstructionLimit caps the VM instructions one call may run. Unset, no
+                          instruction hook is installed and the deadline alone bounds a call.
+                        format: int64
+                        minimum: 1
+                        type: integer
                       keys:
                         description: |-
                           Keys lists the keys to load, in run order. A key the ConfigMap lacks is
@@ -1410,10 +1437,29 @@ spec:
                     - configMapRef
                     - keys
                     type: object
+                  breakerThreshold:
+                    description: |-
+                      BreakerThreshold is the number of errors in a row after which a phase
+                      disables itself until the next successful reload.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  deadlineMs:
+                    description: |-
+                      DeadlineMs is the wall-clock budget of one call, in milliseconds, for
+                      each phase that sets no deadlineMs of its own.
+                    format: int64
+                    minimum: 0
+                    type: integer
                   flowByAxon:
                     description: FlowByAxon is the snippets that run on every flow
                       event.
                     properties:
+                      allowBlock:
+                        description: |-
+                          AllowBlock lets a snippet of this phase enforce a block verdict. Unset,
+                          a block is recorded as a log entry and never enforced.
+                        type: boolean
                       configMapRef:
                         description: |-
                           ConfigMapRef names the ConfigMap, in the namespace of the resource,
@@ -1426,6 +1472,28 @@ spec:
                         required:
                         - name
                         type: object
+                      deadlineMs:
+                        description: |-
+                          DeadlineMs is the wall-clock budget of one call, in milliseconds. Unset,
+                          the phase takes spec.snippet.deadlineMs, else its own default.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      filters:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          Filters names wirefilter expressions that a flow snippet asks for with
+                          axon.filter(name). The flow phase only: Synapse refuses them under
+                          accessByAxon.
+                        type: object
+                      instructionLimit:
+                        description: |-
+                          InstructionLimit caps the VM instructions one call may run. Unset, no
+                          instruction hook is installed and the deadline alone bounds a call.
+                        format: int64
+                        minimum: 1
+                        type: integer
                       keys:
                         description: |-
                           Keys lists the keys to load, in run order. A key the ConfigMap lacks is
@@ -1443,10 +1511,71 @@ spec:
                     - configMapRef
                     - keys
                     type: object
+                  hotReload:
+                    description: |-
+                      HotReload watches the snippet files and reloads them on save. For
+                      development: the operator mounts a copy of the files, so it has nothing
+                      to watch.
+                    type: boolean
+                  memoryLimitMB:
+                    description: |-
+                      MemoryLimitMB caps the Lua heap of one VM, in MiB. Each worker thread
+                      has one VM per phase.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  reloadDebounceMs:
+                    description: ReloadDebounceMs is the debounce of the hot-reload
+                      watcher.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  required:
+                    description: |-
+                      Required fails the start of Synapse when the snippets cannot load,
+                      instead of running with them off. With it, a bad file stalls the roll
+                      on the first node that gets it.
+                    type: boolean
+                  sharedDicts:
+                    description: |-
+                      SharedDicts declares the dictionaries the snippets share. A snippet
+                      that names one that is not declared reads nil.
+                    items:
+                      description: SharedDict declares a dictionary that every snippet
+                        of every phase shares.
+                      properties:
+                        entries:
+                          description: |-
+                            Entries is the capacity of the dictionary, counted in entries and not
+                            in bytes.
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        name:
+                          description: |-
+                            Name is how a snippet reaches the dictionary, as axon.shared.<name>.
+                            Synapse reserves the prefix axon_.
+                          minLength: 1
+                          pattern: ^[A-Za-z0-9_-]+$
+                          type: string
+                      required:
+                      - entries
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: name must not start with axon_, which Synapse reserves
+                        rule: '!self.name.startsWith(''axon_'')'
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
                 type: object
                 x-kubernetes-validations:
                 - message: set accessByAxon, flowByAxon or both
                   rule: has(self.accessByAxon) || has(self.flowByAxon)
+                - message: filters are not supported under accessByAxon; Synapse refuses
+                    them there
+                  rule: '!has(self.accessByAxon) || !has(self.accessByAxon.filters)'
               tags:
                 description: |-
                   Tags limit the rules Synapse loads to those with a matching tag. Each

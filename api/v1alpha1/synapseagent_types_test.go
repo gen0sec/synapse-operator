@@ -258,6 +258,39 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 		{"a duplicate snippet key",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", "a.lua", "a.lua") },
 			"Duplicate value"},
+		{"a negative snippet deadline",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.DeadlineMs = ptr.To(int64(-1)) }) },
+			"spec.snippet.deadlineMs"},
+		{"a negative reload debounce",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.ReloadDebounceMs = ptr.To(int64(-1)) }) },
+			"spec.snippet.reloadDebounceMs"},
+		{"a zero memory limit",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.MemoryLimitMB = ptr.To(int64(0)) }) },
+			"spec.snippet.memoryLimitMB"},
+		{"a negative breaker threshold",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.BreakerThreshold = ptr.To(int32(-1)) }) },
+			"spec.snippet.breakerThreshold"},
+		{"a zero instruction limit",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.InstructionLimit = ptr.To(int64(0)) }) },
+			"spec.snippet.flowByAxon.instructionLimit"},
+		{"a negative phase deadline",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.DeadlineMs = ptr.To(int64(-1)) }) },
+			"spec.snippet.flowByAxon.deadlineMs"},
+		{"a shared dict with no name",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("", 1)) },
+			"spec.snippet.sharedDicts[0].name"},
+		{"a shared dict name with a dot",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("a.b", 1)) },
+			"spec.snippet.sharedDicts[0].name"},
+		{"a shared dict name with the reserved prefix",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("axon_seen", 1)) },
+			"axon_"},
+		{"a shared dict with no entries",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 0)) },
+			"spec.snippet.sharedDicts[0].entries"},
+		{"two shared dicts of one name",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 1), sharedDict("seen", 2)) },
+			"Duplicate value"},
 		{"a config that is not an object",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Config = &runtime.RawExtension{Raw: []byte(`"mode: agent"`)} },
 			"spec.config"},
@@ -602,6 +635,45 @@ func snippetOf(configMap string, keys ...string) *v1alpha1.AgentSnippet {
 		ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap},
 		Keys:         keys,
 	}}
+}
+
+// snippetWith is a valid agent snippet with every mutation applied.
+func snippetWith(mutate ...func(*v1alpha1.AgentSnippet)) *v1alpha1.AgentSnippet {
+	sn := snippetOf("snips", "a.lua")
+	for _, m := range mutate {
+		m(sn)
+	}
+	return sn
+}
+
+func sharedDict(name string, entries int64) func(*v1alpha1.AgentSnippet) {
+	return func(sn *v1alpha1.AgentSnippet) {
+		sn.SharedDicts = append(sn.SharedDicts, v1alpha1.SharedDict{Name: name, Entries: entries})
+	}
+}
+
+func TestSynapseAgent_AcceptsSnippetSettings(t *testing.T) {
+	a := validAgent()
+	a.Spec.Snippet = snippetWith(
+		func(sn *v1alpha1.AgentSnippet) {
+			sn.Required, sn.HotReload = ptr.To(true), ptr.To(false)
+			sn.ReloadDebounceMs, sn.MemoryLimitMB = ptr.To(int64(0)), ptr.To(int64(1))
+			sn.DeadlineMs, sn.BreakerThreshold = ptr.To(int64(0)), ptr.To(int32(0))
+			sn.FlowByAxon.InstructionLimit, sn.FlowByAxon.DeadlineMs = ptr.To(int64(1)), ptr.To(int64(0))
+			sn.FlowByAxon.AllowBlock = ptr.To(true)
+			sn.FlowByAxon.Filters = map[string]string{"scanner": "ids.score ge 50"}
+		},
+		sharedDict("Watch_list-1", 1), sharedDict("seen", 100000),
+	)
+	want := a.Spec.Snippet.DeepCopy()
+	mustCreateAgent(t, a)
+	var got v1alpha1.SynapseAgent
+	if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(a), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Spec.Snippet, want) {
+		t.Errorf("spec.snippet did not round-trip:\n got %+v\nwant %+v", got.Spec.Snippet, want)
+	}
 }
 
 func TestSynapseAgent_AcceptsSnippet(t *testing.T) {
