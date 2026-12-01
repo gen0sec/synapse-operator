@@ -29,6 +29,14 @@ func statefulWorld(t *testing.T, hosts []string, objs ...client.Object) (*Synaps
 
 func statefulWorldOf(t *testing.T, proxy *synapsev1alpha1.SynapseProxy, hosts []string, objs ...client.Object) (*SynapseRouteReconciler, *synapsev1alpha1.SynapseProxy, *record.FakeRecorder) {
 	t.Helper()
+	events := record.NewFakeRecorder(128)
+	r, proxy := statefulWorldRecording(t, proxy, hosts, events, objs...)
+	return r, proxy, events
+}
+
+// statefulWorldRecording is statefulWorldOf with the recorder of the caller.
+func statefulWorldRecording(t *testing.T, proxy *synapsev1alpha1.SynapseProxy, hosts []string, events record.EventRecorder, objs ...client.Object) (*SynapseRouteReconciler, *synapsev1alpha1.SynapseProxy) {
+	t.Helper()
 	var listeners []gwv1.Listener
 	for i, h := range hosts {
 		listeners = append(listeners, httpListener("l"+string(rune('a'+i)), 80, h))
@@ -45,14 +53,13 @@ func statefulWorldOf(t *testing.T, proxy *synapsev1alpha1.SynapseProxy, hosts []
 		}
 	}
 	all = append(all, objs...)
-	events := record.NewFakeRecorder(128)
 	r := &SynapseRouteReconciler{
 		Client: fake.NewClientBuilder().WithScheme(proxyTestScheme(t)).WithObjects(all...).
 			WithStatusSubresource(&gwv1.GatewayClass{}, &gwv1.Gateway{}, &gwv1.HTTPRoute{}).Build(),
 		ClusterDomain: "cluster.local", GatewayAPI: true, Recorder: events,
 	}
 	mustReconcileRoutes(t, r, proxy)
-	return r, proxy, events
+	return r, proxy
 }
 
 // tenantRoute is annotatedRoute in the namespace ns.
@@ -371,13 +378,14 @@ func TestProxyGateway_HSTSDelegationOwnerReplacesADelegatedRoute(t *testing.T) {
 	owner := tenantRoute("edge", "owner", "a.example.com", synKey+"hsts-max-age", "600")
 	proxy := testProxy("edge", "edge")
 	proxy.Spec.GatewayHSTSDelegation = true
-	r, proxy, events := statefulWorldOf(t, proxy, []string{"a.example.com"}, delegated, owner)
+	events := &objEvents{}
+	r, proxy := statefulWorldRecording(t, proxy, []string{"a.example.com"}, events, delegated, owner)
 	out := upstreamsOf(t, r, proxy)
 	if !strings.Contains(out, "max_age: 600\n") || strings.Contains(out, "hsts: \"off\"") {
 		t.Errorf("want the owner's policy:\n%s", out)
 	}
-	if ev := eventsOf(events, "HostSettingConflict"); len(ev) != 1 {
-		t.Errorf("HostSettingConflict events %q, want one", ev)
+	if ev := events.reason("HostSettingConflict"); len(ev) != 1 || !strings.HasPrefix(ev[0], "aaa/delegated ") {
+		t.Errorf("HostSettingConflict events %q, want one on aaa/delegated", ev)
 	}
 }
 

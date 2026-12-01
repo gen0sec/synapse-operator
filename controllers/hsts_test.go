@@ -288,13 +288,19 @@ func hstsMixedClaims(t *testing.T, ownership bool, claims []hostClaim, objs ...c
 // delegate.
 func hstsMixedDelegating(t *testing.T, delegate, ownership bool, claims []hostClaim, objs ...client.Object) (string, *record.FakeRecorder) {
 	t.Helper()
+	events := record.NewFakeRecorder(64)
+	return hstsMixedRecording(t, events, delegate, ownership, claims, objs...), events
+}
+
+// hstsMixedRecording is hstsMixedDelegating with the recorder of the caller.
+func hstsMixedRecording(t *testing.T, events record.EventRecorder, delegate, ownership bool, claims []hostClaim, objs ...client.Object) string {
+	t.Helper()
 	gc := &gwv1.GatewayClass{}
 	gc.Name = "synapse"
 	gc.Spec.ControllerName = gwv1.GatewayController(ControllerName)
 	gw := &gwv1.Gateway{}
 	gw.Name, gw.Namespace = "gw", "default"
 	gw.Spec.GatewayClassName = "synapse"
-	events := record.NewFakeRecorder(64)
 	out := filepath.Join(t.TempDir(), "u.yaml")
 	r := &IngressReconciler{
 		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(append([]client.Object{gc, gw}, objs...)...).
@@ -318,7 +324,7 @@ func hstsMixedDelegating(t *testing.T, delegate, ownership bool, claims []hostCl
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b), events
+	return string(b)
 }
 
 func hstsRoute(ns, name, host, path string, kv ...string) *gwv1.HTTPRoute {
@@ -685,16 +691,17 @@ func TestRender_HSTSDelegationOwnerReplacesADelegatedRoute(t *testing.T) {
 	gw := hstsGateway("default", "gw")
 	claims := []hostClaim{{host: "shop.example.com", ns: "default", created: time.Unix(1, 0), who: gw}}
 	// "aaa" renders before "default": its delegated claim comes first.
-	out, events := hstsMixedDelegating(t, true, true, claims,
+	events := &objEvents{}
+	out := hstsMixedRecording(t, events, true, true, claims,
 		hstsRoute("aaa", "delegated", "shop.example.com", "/d", "hsts", "off"),
 		hstsRoute("default", "owner", "shop.example.com", "/o", "hsts-max-age", "600"))
 	block := hostBlock(t, out, "shop.example.com")
 	if !strings.Contains(block, "max_age: 600") || strings.Contains(block, `hsts: "off"`) {
 		t.Errorf("want the owner's policy:\n%s", out)
 	}
-	got := eventsOf(events, "HostSettingConflict")
-	if len(got) != 1 || !strings.Contains(got[0], "aaa/delegated") && !strings.Contains(got[0], "owner namespace") {
-		t.Errorf("events = %q, want one HostSettingConflict for the displaced route", got)
+	got := events.reason("HostSettingConflict")
+	if len(got) != 1 || !strings.HasPrefix(got[0], "aaa/delegated ") {
+		t.Errorf("events = %q, want one HostSettingConflict on aaa/delegated", got)
 	}
 }
 
