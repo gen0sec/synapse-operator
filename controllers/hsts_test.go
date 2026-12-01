@@ -394,29 +394,75 @@ func TestRender_HSTSDroppedRouteOfTheOwnersNamespaceClaimsNothing(t *testing.T) 
 	}
 }
 
-func TestRender_HSTSOfARouteOnASharedGatewayIsJudgedByTheGatewaysNamespace(t *testing.T) {
+func TestRender_HSTSOfARouteOnASharedGatewayIsJudgedByItsOwnNamespace(t *testing.T) {
 	// The Gateway is in "default" and holds the host for that namespace; the
-	// route that it carries is in "app".
+	// route that it carries is in "app", which is not the owner.
 	gw := &gwv1.Gateway{}
 	gw.Name, gw.Namespace = "gw", "default"
 	claims := []hostClaim{{host: "shop.example.com", ns: "default", created: time.Unix(1, 0), who: gw}}
 	out, events := hstsMixedClaims(t, true, claims,
 		hstsRoute("app", "shop", "shop.example.com", "/", "hsts-max-age", "600"))
-	if !strings.Contains(hostBlock(t, out, "shop.example.com"), "max_age: 600") {
-		t.Errorf("the route's hsts is not rendered:\n%s", out)
+	if strings.Contains(hostBlock(t, out, "shop.example.com"), "hsts") {
+		t.Errorf("a route outside the owner's namespace set the hsts:\n%s", out)
 	}
-	if got := eventsOf(events, "HostSettingConflict"); len(got) != 0 {
-		t.Errorf("events = %q, want none", got)
+	if got := eventsOf(events, "HostSettingConflict"); len(got) != 1 {
+		t.Errorf("events = %q, want one HostSettingConflict", got)
 	}
 
-	// Another route on the same Gateway is judged the same way: the first
-	// writer keeps the host.
+	// The owner's own route on the same Gateway sets it, and the first
+	// writer of the owner namespace keeps the host.
 	out, events = hstsMixedClaims(t, true, claims,
-		hstsRoute("app", "shop", "shop.example.com", "/", "hsts-max-age", "600"),
-		hstsRoute("zzz", "other", "shop.example.com", "/other", "hsts-max-age", "900"))
+		hstsRoute("default", "first", "shop.example.com", "/", "hsts-max-age", "600"),
+		hstsRoute("default", "second", "shop.example.com", "/other", "hsts-max-age", "900"))
 	block := hostBlock(t, out, "shop.example.com")
 	if !strings.Contains(block, "max_age: 600") || strings.Contains(block, "900") {
 		t.Errorf("want the first writer's policy:\n%s", out)
+	}
+}
+
+func TestRender_HSTSRouteOutsideTheHostOwnersNamespaceIsRefused(t *testing.T) {
+	gw := &gwv1.Gateway{}
+	gw.Name, gw.Namespace = "gw", "default"
+	claims := []hostClaim{{host: "shop.example.com", ns: "default", created: time.Unix(1, 0), who: gw}}
+	for _, tc := range []struct {
+		name      string
+		ownership bool
+		objs      []client.Object
+	}{
+		// "aaa" renders before "default", and the Gateway's namespace owns the host.
+		{"ownership", true, []client.Object{
+			hstsRoute("default", "owner", "shop.example.com", "/", "hsts-max-age", "600"),
+			hstsRoute("aaa", "intruder", "shop.example.com", "/other", "hsts-max-age", "1"),
+		}},
+		{"ownership-off", true, []client.Object{
+			hstsRoute("default", "owner", "shop.example.com", "/", "hsts-max-age", "600"),
+			hstsRoute("aaa", "intruder", "shop.example.com", "/other", "hsts", "off"),
+		}},
+		// Under None the Ingress in "default" programs the host first.
+		{"none", false, []client.Object{
+			hstsIngress("default", "shop", "shop.example.com", "hsts-max-age", "600"),
+			hstsRoute("aaa", "intruder", "shop.example.com", "/other", "hsts", "off"),
+		}},
+		{"none-max-age", false, []client.Object{
+			hstsIngress("default", "shop", "shop.example.com", "hsts-max-age", "600"),
+			hstsRoute("aaa", "intruder", "shop.example.com", "/other", "hsts-max-age", "1"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cl []hostClaim
+			if tc.ownership {
+				cl = claims
+			}
+			out, events := hstsMixedClaims(t, tc.ownership, cl, tc.objs...)
+			block := hostBlock(t, out, "shop.example.com")
+			if !strings.Contains(block, "max_age: 600") || strings.Contains(block, "max_age: 1\n") || strings.Contains(block, `hsts: "off"`) {
+				t.Errorf("want the owner's policy only:\n%s", out)
+			}
+			got := eventsOf(events, "HostSettingConflict")
+			if len(got) != 1 || !strings.Contains(got[0], "namespace default,") {
+				t.Errorf("events = %q, want one HostSettingConflict naming namespace default", got)
+			}
+		})
 	}
 }
 
