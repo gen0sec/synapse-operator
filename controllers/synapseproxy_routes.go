@@ -114,6 +114,7 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		StatusAddresses:          addresses,
 		Recorder:                 r.Recorder,
 		HostOwnership:            proxy.Spec.HostOwnership != "None",
+		GatewayHSTSDelegation:    proxy.Spec.GatewayHSTSDelegation,
 		HostClaims:               proxyHostClaimsName(&proxy),
 		LedgerReader:             r.Reader,
 		RecordClaims:             true,

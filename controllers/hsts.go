@@ -200,11 +200,16 @@ func (m *renderModel) hostSettingOwner(host string) (string, bool) {
 
 // hostSettingAllowed says whether obj may set `what` on host. Only the
 // owner namespace may, an HTTPRoute included: the namespace of its Gateway
-// is no proof of ownership. A refusal is told to obj once per host. Call it
-// only after a route of obj on host was programmed.
-func (r *IngressReconciler) hostSettingAllowed(m *renderModel, obj client.Object, host, what string) bool {
+// is no proof of ownership. With GatewayHSTSDelegation an HTTPRoute that
+// attached to host through a Gateway of the owner's namespace (gatewayNS) may
+// too. A refusal is told to obj once per host. Call it only after a route of
+// obj on host was programmed.
+func (r *IngressReconciler) hostSettingAllowed(m *renderModel, obj client.Object, host, what, gatewayNS string) bool {
 	owner, ok := m.hostSettingOwner(host)
 	if !ok || owner == obj.GetNamespace() {
+		return true
+	}
+	if r.GatewayHSTSDelegation && gatewayNS != "" && owner == gatewayNS {
 		return true
 	}
 	r.hostSettingConflict(m, obj, host, what, "belongs to namespace "+owner+", which had it first")
@@ -227,17 +232,19 @@ func (r *IngressReconciler) hostSettingConflict(m *renderModel, obj client.Objec
 }
 
 // routeProgrammed is called when a route of obj on host was added. The first
-// to do so owns the host's settings; obj's own are then claimed.
-func (r *IngressReconciler) routeProgrammed(m *renderModel, obj client.Object, host string, a annSettings) {
+// to do so owns the host's settings; obj's own are then claimed. gatewayNS is
+// the namespace of the Gateway an HTTPRoute attached to host with, "" for an
+// Ingress.
+func (r *IngressReconciler) routeProgrammed(m *renderModel, obj client.Object, host string, a annSettings, gatewayNS string) {
 	m.noteHostOwner(host, obj.GetNamespace())
-	r.claimHSTS(m, obj, host, a)
+	r.claimHSTS(m, obj, host, a, gatewayNS)
 }
 
 // claimHSTS gives host the hsts policy of obj, if obj's namespace owns the
-// host. Within the owner namespace the first object to ask, in render order,
+// host or, with delegation, its Gateway's does. Within the owner namespace the first object to ask, in render order,
 // keeps the host; a later one with another policy is told.
-func (r *IngressReconciler) claimHSTS(m *renderModel, obj client.Object, host string, a annSettings) {
-	if a.hsts.policy == nil || !r.hostSettingAllowed(m, obj, host, "hsts annotations") {
+func (r *IngressReconciler) claimHSTS(m *renderModel, obj client.Object, host string, a annSettings, gatewayNS string) {
+	if a.hsts.policy == nil || !r.hostSettingAllowed(m, obj, host, "hsts annotations", gatewayNS) {
 		return
 	}
 	from := obj.GetNamespace() + "/" + obj.GetName()

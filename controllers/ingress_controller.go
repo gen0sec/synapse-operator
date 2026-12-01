@@ -100,6 +100,10 @@ type IngressReconciler struct {
 	// first: another namespace's rule, server-alias or TLS host for it is
 	// left out and reported. Off, the first source in render order wins.
 	HostOwnership bool
+	// GatewayHSTSDelegation lets an HTTPRoute set the HSTS of a host that
+	// the namespace of the Gateway it attached with owns, though the route
+	// is in another namespace. Off, only the owner's own objects do.
+	GatewayHSTSDelegation bool
 	// ExtraClaims, when set, is called when HostOwnership is on, for the
 	// claims of what RenderExtra brings, so that they are resolved with
 	// the Ingresses'.
@@ -508,7 +512,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 					}
 					path = written
 					if m.addRegexRoute(host, path, servers, a, nil, nil) {
-						r.routeProgrammed(m, ing, host, a)
+						r.routeProgrammed(m, ing, host, a, "")
 					} else {
 						logger.Info("regex route conflict ignored (first-writer-wins)",
 							"host", host, "regex", path, "ingress", ing.Namespace+"/"+ing.Name)
@@ -521,7 +525,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 							continue
 						}
 						if m.addRegexRoute(alias, path, servers, a, nil, nil) {
-							r.routeProgrammed(m, ing, alias, a)
+							r.routeProgrammed(m, ing, alias, a, "")
 						} else {
 							logger.Info("regex route conflict ignored on server-alias (first-writer-wins)",
 								"host", alias, "regex", path, "ingress", ing.Namespace+"/"+ing.Name, "primary_host", host)
@@ -549,7 +553,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 					continue
 				}
 				if m.addRoute(host, path, servers, a, nil, nil) {
-					r.routeProgrammed(m, ing, host, a)
+					r.routeProgrammed(m, ing, host, a, "")
 				} else {
 					logger.Info("route conflict ignored (first-writer-wins)",
 						"host", host, "path", path, "ingress", ing.Namespace+"/"+ing.Name)
@@ -565,7 +569,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 						continue
 					}
 					if m.addRoute(alias, path, servers, a, nil, nil) {
-						r.routeProgrammed(m, ing, alias, a)
+						r.routeProgrammed(m, ing, alias, a, "")
 					} else {
 						logger.Info("route conflict ignored on server-alias (first-writer-wins)",
 							"host", alias, "path", path, "ingress", ing.Namespace+"/"+ing.Name, "primary_host", host)
