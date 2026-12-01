@@ -87,7 +87,13 @@ type gatewayStatuses struct {
 	// annotationRefused holds, per route, what its annotations ask for that
 	// an HTTPRoute of a SynapseProxy Gateway says another way, or cannot carry.
 	annotationRefused map[types.NamespacedName][]string
+	// annotationEvents holds, per route, what its header, redirect and
+	// upstream TLS annotations ask for that is not carried out.
+	annotationEvents map[types.NamespacedName][]gwEvent
 }
+
+// gwEvent is a Warning to raise on an HTTPRoute.
+type gwEvent struct{ reason, message string }
 
 const (
 	// reasonHostnameConflict is ours: the API has no reason for a host that
@@ -188,6 +194,12 @@ type gwMatch struct {
 	forwardedFor, circuitBreaker *bool
 	// conn is what the route's annotations say of the connection.
 	conn connSettings
+	// redirect and upstreamTLS are what the route's annotations say of its
+	// redirect and of its TLS to the back-end; ssl is backend-protocol.
+	redirectStatus   *uint64
+	redirectLocation string
+	ssl              *bool
+	upstreamTLS      *upstreamTLSCfg
 	// what names the match in a message: "rule 0, match 1".
 	what string
 
@@ -211,6 +223,7 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 
 		routeSwitchRefused: map[types.NamespacedName][]string{},
 		annotationRefused:  map[types.NamespacedName][]string{},
+		annotationEvents:   map[types.NamespacedName][]gwEvent{},
 	}
 	bound := boundGatewayClasses(in.classes, in.proxy)
 	for i := range in.classes {
@@ -337,8 +350,8 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		if len(rules.annotationRefused) > 0 {
 			out.annotationRefused[key] = rules.annotationRefused
 		}
-		if len(rules.annotationRefused) > 0 {
-			out.annotationRefused[key] = rules.annotationRefused
+		if len(rules.events) > 0 {
+			out.annotationEvents[key] = rules.events
 		}
 		for _, n := range a.accepted {
 			p := &parents[n]
@@ -784,6 +797,9 @@ type ruleSet struct {
 	// annotationRefused lists the annotations that ask for what an
 	// HTTPRoute says another way, with what to use instead.
 	annotationRefused []string
+	// events are Warnings for the route: shadowed headers, refused redirect
+	// codes and upstream TLS values, and server names that are no use.
+	events []gwEvent
 }
 
 // connSettings are the annotations of an HTTPRoute that set how its routes
@@ -814,6 +830,80 @@ func routeAnnotations(rt *gwv1.HTTPRoute) (conn connSettings, refused []string) 
 	return conn, refused
 }
 
+// withAnnotationHeaders puts the annotation's header lines ("Name: value")
+// before the filter's own, as on an Ingress, and drops each that a filter of
+// the rule sets, adds to or removes: the filter wins per header name. It
+// returns the headers it dropped.
+func withAnnotationHeaders(lines, set []string, add, remove []string) (merged, shadowed []string) {
+	named := map[string]bool{}
+	for _, l := range set {
+		named[headerLineName(l)] = true
+	}
+	for _, h := range add {
+		named[headerLineName(h)] = true
+	}
+	for _, n := range remove {
+		named[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	for _, l := range lines {
+		if name := headerLineName(l); named[name] {
+			shadowed = append(shadowed, strings.TrimSpace(strings.SplitN(l, ":", 2)[0]))
+		} else {
+			merged = append(merged, l)
+		}
+	}
+	return append(merged, set...), shadowed
+}
+
+func headerLineName(line string) string {
+	name, _, _ := strings.Cut(line, ":")
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// routeAnnotationEvents are the warnings for the values of a route's redirect
+// and upstream TLS annotations that Synapse does not take. The CA annotations
+// are not read here yet.
+func routeAnnotationEvents(a annSettings) []gwEvent {
+	var out []gwEvent
+	if a.redirectCodeRefused != "" {
+		out = append(out, gwEvent{"InvalidRedirectCode", fmt.Sprintf(
+			"redirect code %q is not one of 301, 302, 303, 307, 308; the redirect uses its default", a.redirectCodeRefused)})
+	}
+	for _, refused := range a.upstreamTLS.refused {
+		if strings.Contains(refused, "upstream-tls-ca") || strings.Contains(refused, "proxy-ssl-secret") {
+			continue
+		}
+		out = append(out, gwEvent{"InvalidUpstreamTLS", fmt.Sprintf(
+			"annotation %s cannot be used; the route keeps the default", refused)})
+	}
+	return out
+}
+
+// upstreamTLS is the upstream_tls block of a rule's routes, with the server
+// name taken from its Service when the annotations give none, and what to
+// say of a name that is no use or that leaves the choice open.
+func (in gatewayInputs) upstreamTLS(rt *gwv1.HTTPRoute, rule gwv1.HTTPRouteRule, a annSettings) (*upstreamTLSCfg, []gwEvent) {
+	var events []gwEvent
+	on := a.ssl != nil && *a.ssl
+	if a.upstreamTLS.sni == "" {
+		if names := serviceNames(rt, rule, in.clusterDomain); len(names) > 0 && !usableSNI(names[0]) {
+			if on {
+				events = append(events, gwEvent{"InvalidUpstreamTLS", fmt.Sprintf(
+					"back-end %s is no usable TLS server name; the rule sends none. Set upstream-tls-sni", names[0])})
+			}
+		} else if len(names) > 0 {
+			a.upstreamTLS.sni = names[0]
+			if len(names) > 1 && on {
+				events = append(events, gwEvent{"UpstreamTLSSNIAmbiguous", fmt.Sprintf(
+					"rule has back-ends %s; their certificates are checked against %s. Set upstream-tls-sni to name another",
+					strings.Join(names, ", "), names[0])})
+			}
+		}
+	}
+	a.upstreamTLS.caFile = ""
+	return a.upstreamTLSCfg(), events
+}
+
 // rules turns a route's rules into matches on each of its hosts.
 //
 // Two things can be wrong, and they are not treated alike.
@@ -833,6 +923,8 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 	forwardedFor, circuitBreaker, set.routeSwitchRefused = parseRouteSwitches(rt.Annotations)
 	conn, refused := routeAnnotations(rt)
 	set.annotationRefused = refused
+	ann := parseAnnotations(rt.Annotations)
+	set.events = routeAnnotationEvents(ann)
 	position := 0
 	for ri, rule := range rt.Spec.Rules {
 		what := fmt.Sprintf("rule %d", ri)
@@ -840,6 +932,19 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 			what = fmt.Sprintf("rule %q", *rule.Name)
 		}
 		headers, problem := headerModifiers(rule.Filters)
+		if problem == "" {
+			var shadowed []string
+			headers.reqSet, shadowed = withAnnotationHeaders(ann.reqHeaders, headers.reqSet, headers.reqAdd, headers.reqRemove)
+			for _, h := range shadowed {
+				set.events = append(set.events, gwEvent{"AnnotationShadowed", fmt.Sprintf(
+					"%s: request header %s is set by a filter of the rule; the annotation's value is ignored", what, h)})
+			}
+			headers.respSet, shadowed = withAnnotationHeaders(ann.respHeaders, headers.respSet, headers.respAdd, headers.respRemove)
+			for _, h := range shadowed {
+				set.events = append(set.events, gwEvent{"AnnotationShadowed", fmt.Sprintf(
+					"%s: response header %s is set by a filter of the rule; the annotation's value is ignored", what, h)})
+			}
+		}
 		switch {
 		case problem != "":
 		case rule.Timeouts != nil:
@@ -859,6 +964,12 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 			set.unsupported = append(set.unsupported, what+": "+problem)
 		}
 		refused := problem != "" || len(servers) == 0
+		var tls *upstreamTLSCfg
+		if !refused {
+			var ev []gwEvent
+			tls, ev = in.upstreamTLS(rt, rule, ann)
+			set.events = append(set.events, ev...)
+		}
 
 		ruleMatches := rule.Matches
 		if len(ruleMatches) == 0 {
@@ -897,6 +1008,7 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 					host: host, kind: kind, value: value, regex: written, method: method, conditions: conditions,
 					refused: refused, servers: servers, headers: headers, what: where,
 					forwardedFor: forwardedFor, circuitBreaker: circuitBreaker, conn: conn,
+					redirectStatus: ann.redirectStatus, redirectLocation: ann.redirectLocation, ssl: ann.ssl, upstreamTLS: tls,
 					created: rt.CreationTimestamp, route: types.NamespacedName{Namespace: rt.Namespace, Name: rt.Name}, position: position,
 				})
 			}
@@ -1257,6 +1369,8 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 		rc.respAdd, rc.respRemove = mt.headers.respAdd, mt.headers.respRemove
 		rc.forwardedFor = withDefault(mt.forwardedFor, m.defaultForwardedFor)
 		rc.circuitBreaker = withDefault(mt.circuitBreaker, m.defaultCircuitBreaker)
+		rc.redirectStatus, rc.redirectLocation = mt.redirectStatus, mt.redirectLocation
+		rc.ssl, rc.upstreamTLS = mt.ssl, mt.upstreamTLS
 		c := mt.conn
 		rc.http2, rc.forceHTTPS, rc.healthcheck, rc.disableAccessLog = c.http2, c.forceHTTPS, c.healthcheck, c.disableAccessLog
 		rc.connectTimeout, rc.readTimeout, rc.writeTimeout, rc.idleTimeout, rc.maxBodySize = c.connectTimeout, c.readTimeout, c.writeTimeout, c.idleTimeout, c.body

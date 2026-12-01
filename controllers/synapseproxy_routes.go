@@ -153,6 +153,7 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				if refused := gatewayStatus.annotationRefused[client.ObjectKeyFromObject(rt)]; len(refused) > 0 {
 					render.reportUnsupportedAnnotations(ctx, rt, refused)
 				}
+				render.reportGatewayEvents(ctx, rt, gatewayStatus.annotationEvents[client.ObjectKeyFromObject(rt)])
 			}
 			// Rendered from a lookup that failed, the routes would lack a
 			// backend that is there: nothing is written, and it is retried.
