@@ -133,6 +133,7 @@ func TestRenderProxyConfig_Golden(t *testing.T) {
 				{Name: "https", Port: 443, Protocol: "TLS", TCPMSS: &mss},
 			}
 		})},
+		"tags": {Proxy: proxyForConfig(proxyWithTags([]string{"web-*", "db"}, []string{"canary"}))},
 		"server": {Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
 			threads, ws, pool, tasks := intstr.FromInt32(8), false, int32(512), int32(4)
 			s.Server = &synapsev1alpha1.ProxyServerSpec{
@@ -426,6 +427,8 @@ func TestRenderProxyConfig_RefusesKeysItOwns(t *testing.T) {
 		"proxy.server.work_stealing":                `false`,
 		"proxy.server.upstream_keepalive_pool_size": `10`,
 		"proxy.server.listener_tasks_per_fd":        `2`,
+		"tags":                                      `["a"]`,
+		"exclude_tags":                              `["a"]`,
 		"logging.level":                             `"trace"`,
 		"platform.api_key":                          `"plaintext"`,
 		"pingora":                                   `{}`,
@@ -595,6 +598,8 @@ func TestRenderProxyConfig_HashTracksTheRenderedConfigOnly(t *testing.T) {
 		"a typed field":   {APIKey: "k-1", Proxy: proxyForConfig(withKey, func(s *synapsev1alpha1.SynapseProxySpec) { s.Logging = &synapsev1alpha1.LoggingSpec{Level: "debug"} })},
 		"raw config":      {APIKey: "k-1", Proxy: proxyForConfig(withKey, rawConfig(`{"proxy": {"h2c": false}}`))},
 		"the API key":     {APIKey: "k-2", Proxy: proxyForConfig(withKey)},
+		"tags":            {APIKey: "k-1", Proxy: proxyForConfig(withKey, proxyWithTags([]string{"web"}, nil))},
+		"exclude tags":    {APIKey: "k-1", Proxy: proxyForConfig(withKey, proxyWithTags(nil, []string{"web"}))},
 		"a CPU request without a limit": {APIKey: "k-1", Proxy: proxyForConfig(withKey, func(s *synapsev1alpha1.SynapseProxySpec) {
 			s.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
 		})},
@@ -798,6 +803,44 @@ func TestRenderProxyConfig_ErrorsComeInAStableOrder(t *testing.T) {
 			t.Fatalf("the same spec reported its errors in a different order:\n%v\nvs\n%v", first, again)
 		}
 	}
+}
+
+func proxyWithTags(tags, exclude []string) func(*synapsev1alpha1.SynapseProxySpec) {
+	return func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.Tags = tags
+		s.ExcludeTags = exclude
+	}
+}
+
+func TestRenderProxyConfig_Tags(t *testing.T) {
+	tree := func(mutate ...func(*synapsev1alpha1.SynapseProxySpec)) map[string]any {
+		var tr map[string]any
+		if err := yaml.Unmarshal(renderOK(t, ProxyConfigInput{Proxy: proxyForConfig(mutate...)}).YAML, &tr); err != nil {
+			t.Fatal(err)
+		}
+		return tr
+	}
+
+	t.Run("unset renders neither key", func(t *testing.T) {
+		tr := tree()
+		wantAbsent(t, tr, "tags")
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("empty lists render neither key", func(t *testing.T) {
+		tr := tree(proxyWithTags([]string{}, []string{}))
+		wantAbsent(t, tr, "tags")
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("tags alone", func(t *testing.T) {
+		tr := tree(proxyWithTags([]string{"web-*", "db"}, nil))
+		wantList(t, tr, "tags", []any{"web-*", "db"})
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("exclude tags alone", func(t *testing.T) {
+		tr := tree(proxyWithTags(nil, []string{"canary"}))
+		wantAbsent(t, tr, "tags")
+		wantList(t, tr, "exclude_tags", []any{"canary"})
+	})
 }
 
 func TestRenderProxyConfig_Server(t *testing.T) {

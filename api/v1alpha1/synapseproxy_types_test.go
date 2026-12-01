@@ -124,6 +124,8 @@ func TestSynapseProxy_FullSpecIsAccepted(t *testing.T) {
 	p.Spec.TLS = &v1alpha1.TLSSpec{Grade: "high"}
 	p.Spec.TrustedProxies = []string{"10.0.0.0/8", "fd00::/8"}
 	p.Spec.Logging = &v1alpha1.LoggingSpec{Level: "debug"}
+	p.Spec.Tags = []string{"web-*"}
+	p.Spec.ExcludeTags = []string{"canary"}
 	threads, ws, pool, tasks := intstr.FromInt32(8), true, int32(256), int32(2)
 	p.Spec.Server = &v1alpha1.ProxyServerSpec{
 		Threads: &threads, WorkStealing: &ws, UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks,
@@ -182,6 +184,36 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"an empty image",
 			func(p *v1alpha1.SynapseProxy) { p.Spec.Image = "" },
 			"spec.image"},
+		{"an uppercase tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"Web"} },
+			"spec.tags"},
+		{"a tag with a space",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"a b"} },
+			"spec.tags"},
+		{"a bare star tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"*"} },
+			"spec.tags"},
+		{"a double star tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"web**"} },
+			"spec.tags"},
+		{"a 65-character tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{strings.Repeat("a", 65)} },
+			"spec.tags"},
+		{"a 65-character selector stem",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{strings.Repeat("a", 65) + "*"} },
+			"spec.tags"},
+		{"65 tags",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = manyTags(65) },
+			"spec.tags"},
+		{"a duplicate tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"web", "web"} },
+			"Duplicate value"},
+		{"an invalid exclude tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ExcludeTags = []string{"Web"} },
+			"spec.excludeTags"},
+		{"65 exclude tags",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ExcludeTags = manyTags(65) },
+			"spec.excludeTags"},
 		{"negative replicas",
 			func(p *v1alpha1.SynapseProxy) { n := int32(-1); p.Spec.Replicas = &n },
 			"spec.replicas in body should be greater than or equal to 0"},
@@ -374,6 +406,13 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 // Every rule above is a rule about the spec. An object with no spec at all
 // would slip past all of them, and the typed client cannot show it: it always
 // writes one.
+func TestSynapseProxy_AcceptsTags(t *testing.T) {
+	p := validProxy()
+	p.Spec.Tags = append(manyTags(63), "web-*")
+	p.Spec.ExcludeTags = []string{"a", "x_y-9", "prefix-*", strings.Repeat("a", 64), strings.Repeat("b", 64) + "*"}
+	mustCreate(t, p)
+}
+
 func TestSynapseProxy_RejectsAnObjectWithoutASpec(t *testing.T) {
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": v1alpha1.GroupVersion.String(),

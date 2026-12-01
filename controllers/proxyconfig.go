@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,6 +103,8 @@ var ownedConfigKeys = []ownedConfigKey{
 	{"proxy.server.work_stealing", "use spec.server.workStealing"},
 	{"proxy.server.upstream_keepalive_pool_size", "use spec.server.upstreamKeepalivePoolSize"},
 	{"proxy.server.listener_tasks_per_fd", "use spec.server.listenerTasksPerFD"},
+	{"tags", "use spec.tags"},
+	{"exclude_tags", "use spec.excludeTags"},
 	{"logging.level", "use spec.logging.level"},
 	{"platform.api_key", "use spec.platform.apiKeySecretRef"},
 	// Aliases Synapse accepts for the two sections above. Beside the
@@ -231,6 +234,12 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		if srv.ListenerTasksPerFD != nil {
 			setConfig(cfg, "proxy.server.listener_tasks_per_fd", int64(*srv.ListenerTasksPerFD))
 		}
+	}
+	if len(spec.Tags) > 0 {
+		setConfig(cfg, "tags", slices.Clone(spec.Tags))
+	}
+	if len(spec.ExcludeTags) > 0 {
+		setConfig(cfg, "exclude_tags", slices.Clone(spec.ExcludeTags))
 	}
 	if spec.Logging != nil && spec.Logging.Level != "" {
 		setConfig(cfg, "logging.level", spec.Logging.Level)

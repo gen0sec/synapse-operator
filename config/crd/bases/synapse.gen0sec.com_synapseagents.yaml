@@ -1434,10 +1434,10 @@ spec:
                 type: object
               tags:
                 description: |-
-                  Tags limit the rules the agent loads to those with a matching tag. Each
+                  Tags limit the rules Synapse loads to those with a matching tag. Each
                   entry is an exact tag or a prefix ending in * (web-*). Empty means no
                   include filter. Tags are lowercase letters, digits, _ and -, up to 64
-                  characters before the *. A change restarts the agent pods.
+                  characters before the *. A change restarts the pods.
                 items:
                   pattern: ^[a-z0-9_-]{1,64}\*?$
                   type: string
