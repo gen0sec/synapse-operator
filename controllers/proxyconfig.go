@@ -254,6 +254,7 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		if sn.FlowByAxon != nil {
 			setConfig(cfg, "snippet.flow_by_axon.files", snippetPaths(in.FlowSnippetFiles))
 		}
+		setSnippetSettings(cfg, snippetSettings(sn.SnippetSettings, sn.AccessByAxon, sn.FlowByAxon))
 	}
 	if spec.Logging != nil && spec.Logging.Level != "" {
 		setConfig(cfg, "logging.level", spec.Logging.Level)
@@ -356,6 +357,8 @@ func checkProxySnippetKeys(in ProxyConfigInput, raw map[string]any, specPath *fi
 			errs = append(errs, field.Invalid(specPath.Child("snippet", phase.name), "<keys>", "no snippet files were resolved"))
 		}
 	}
+	keys = append(keys, snippetSettingKeys(snippetSettings(sn.SnippetSettings, sn.AccessByAxon, sn.FlowByAxon),
+		"use spec.snippet, or remove the key")...)
 	return append(checkOwnedConfigKeysIn(keys, raw, specPath.Child("config")), errs...)
 }
 
