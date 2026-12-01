@@ -436,3 +436,13 @@ func TestProxy_FollowsItsSnippets(t *testing.T) {
 	change(t, e.k8s, flow, func() { flow.Data["f.lua"] = "-- flow-2" })
 	configHas("an edit of the flow ConfigMap is followed", "-- flow-2")
 }
+
+// The Secret size check is about the snippet files. A proxy without any
+// renders as it did before, whatever the size of its config.
+func TestProxy_LargeConfigWithoutSnippetStillRenders(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.proxy(rawConfig(`{"logging": {"note": "` + strings.Repeat("x", agentSecretLimit+10_000) + `"}}`))
+	e.renderRoutes(p)
+	e.reconcile(p)
+	wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+}

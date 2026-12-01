@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -773,7 +774,15 @@ func TestSynapseProxy_AcceptsSnippet(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := validProxy()
 			p.Spec.Snippet = snippet
+			want := snippet.DeepCopy()
 			mustCreate(t, p)
+			var got v1alpha1.SynapseProxy
+			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Spec.Snippet, want) {
+				t.Errorf("spec.snippet did not round-trip:\n got %+v\nwant %+v", got.Spec.Snippet, want)
+			}
 		})
 	}
 }
@@ -785,7 +794,7 @@ func TestSynapseProxy_RejectsSnippet(t *testing.T) {
 		want    string
 	}{
 		{"a snippet with no phase", &v1alpha1.ProxySnippet{}, "set accessByAxon, flowByAxon or both"},
-		{"an access phase with no keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips")}, "spec.snippet.accessByAxon.keys"},
+		{"an access phase with no keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips", []string{}...)}, "should have at least 1 items"},
 		{"a flow phase with no ConfigMap name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("", "a.lua")}, "spec.snippet.flowByAxon.configMapRef.name"},
 		{"17 access keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips", manyTags(17)...)}, "spec.snippet.accessByAxon.keys"},
 		{"a duplicate flow key", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "a.lua", "a.lua")}, "Duplicate value"},

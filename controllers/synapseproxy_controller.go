@@ -164,9 +164,11 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return o, nil
 	}
 	snippets := append(slices.Clone(access), flow...)
-	if reason, message := checkProxySecretSize(cfg.YAML, snippets); reason != "" {
-		o.invalid(reason, message)
-		return o, nil
+	if len(snippets) > 0 {
+		if reason, message := checkProxySecretSize(cfg.YAML, snippets); reason != "" {
+			o.invalid(reason, message)
+			return o, nil
+		}
 	}
 	o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionTrue, Reason: ReasonRendered,
 		Message: "spec renders to a Synapse configuration"}
