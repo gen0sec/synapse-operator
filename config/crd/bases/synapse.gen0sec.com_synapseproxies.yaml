@@ -994,6 +994,15 @@ spec:
                   the operator itself sets is refused, not overridden.
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              excludeTags:
+                description: ExcludeTags drop the rules with a matching tag. Same
+                  syntax as tags.
+                items:
+                  pattern: ^[a-z0-9_-]{1,64}\*?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
               hostNetwork:
                 description: |-
                   HostNetwork runs the proxy pods in the network namespace of their node,
@@ -1358,6 +1367,18 @@ spec:
                 - message: externalTrafficPolicy needs type NodePort or LoadBalancer
                   rule: '!has(self.externalTrafficPolicy) || (has(self.type) && self.type
                     != ''ClusterIP'')'
+              tags:
+                description: |-
+                  Tags limit the rules Synapse loads to those with a matching tag. Each
+                  entry is an exact tag or a prefix ending in * (web-*). Empty means no
+                  include filter. Tags are lowercase letters, digits, _ and -, up to 64
+                  characters before the *. A change restarts the pods.
+                items:
+                  pattern: ^[a-z0-9_-]{1,64}\*?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
               tls:
                 description: TLS configures TLS termination on the TLS listeners.
                 properties:

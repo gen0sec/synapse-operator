@@ -176,28 +176,6 @@ type SynapseAgentSpec struct {
 	TagSelectors `json:",inline"`
 }
 
-// TagSelectors are the rule tag selectors of an agent.
-type TagSelectors struct {
-	// Tags limit the rules the agent loads to those with a matching tag. Each
-	// entry is an exact tag or a prefix ending in * (web-*). Empty means no
-	// include filter. Tags are lowercase letters, digits, _ and -, up to 64
-	// characters before the *. A change restarts the agent pods.
-	//
-	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:Pattern=`^[a-z0-9_-]{1,64}\*?$`
-	Tags []string `json:"tags,omitempty"`
-
-	// ExcludeTags drop the rules with a matching tag. Same syntax as tags.
-	//
-	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:Pattern=`^[a-z0-9_-]{1,64}\*?$`
-	ExcludeTags []string `json:"excludeTags,omitempty"`
-}
-
 // AgentPlatformSpec connects the agent to the Gen0Sec platform.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.policyEdges) || !has(self.policyEdges.enabled) || !self.policyEdges.enabled || (has(self.identity) && has(self.identity.enabled) && self.identity.enabled)",message="policyEdges.enabled needs identity.enabled: true"

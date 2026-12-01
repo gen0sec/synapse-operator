@@ -202,6 +202,8 @@ type SynapseProxySpec struct {
 	//
 	// +optional
 	Config *runtime.RawExtension `json:"config,omitempty"`
+
+	TagSelectors `json:",inline"`
 }
 
 // ProxyServiceSpec describes the Service in front of the proxy.
