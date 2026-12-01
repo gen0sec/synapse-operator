@@ -363,3 +363,64 @@ func TestProxyGateway_HSTSDelegationStopsAtTheGateway(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyGateway_HSTSDelegationOwnerReplacesADelegatedRoute(t *testing.T) {
+	// "aaa" renders before "edge", the Gateway's namespace and the owner.
+	delegated := tenantRoute("aaa", "delegated", "a.example.com", synKey+"hsts", "off")
+	delegated.Spec.Rules = []gwv1.HTTPRouteRule{to("app", prefix("/d"))}
+	owner := tenantRoute("edge", "owner", "a.example.com", synKey+"hsts-max-age", "600")
+	proxy := testProxy("edge", "edge")
+	proxy.Spec.GatewayHSTSDelegation = true
+	r, proxy, events := statefulWorldOf(t, proxy, []string{"a.example.com"}, delegated, owner)
+	out := upstreamsOf(t, r, proxy)
+	if !strings.Contains(out, "max_age: 600\n") || strings.Contains(out, "hsts: \"off\"") {
+		t.Errorf("want the owner's policy:\n%s", out)
+	}
+	if ev := eventsOf(events, "HostSettingConflict"); len(ev) != 1 {
+		t.Errorf("HostSettingConflict events %q, want one", ev)
+	}
+}
+
+func TestProxyGateway_HSTSDelegationHonoursAllowedRoutes(t *testing.T) {
+	rt := tenantRoute("apps", "r", "a.example.com", synKey+"hsts-max-age", "600")
+	proxy := testProxy("edge", "edge")
+	proxy.Spec.GatewayHSTSDelegation = true
+	l := httpListener("la", 80, "a.example.com")
+	l.AllowedRoutes = &gwv1.AllowedRoutes{Namespaces: &gwv1.RouteNamespaces{From: ptr(gwv1.NamespacesFromSame)}}
+	gw := gateway("edge", "web", l)
+	r, proxy, _ := statefulWorldOf(t, proxy, nil, rt)
+	// Swap the Gateway for one that admits only its own namespace.
+	var cur gwv1.Gateway
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(&gw), &cur); err != nil {
+		t.Fatal(err)
+	}
+	cur.Spec.Listeners = gw.Spec.Listeners
+	if err := r.Update(context.Background(), &cur); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcileRoutes(t, r, proxy)
+	if out := upstreamsOf(t, r, proxy); strings.Contains(out, "max_age: 600") {
+		t.Errorf("a route the listener does not admit set the hsts:\n%s", out)
+	}
+}
+
+func TestProxyGateway_HSTSDelegationCountsTheFirstGatewayOnly(t *testing.T) {
+	second := gateway("other", "web2", httpListener("la", 80, "a.example.com"))
+	intruder := tenantRoute("other", "intruder", "a.example.com", synKey+"hsts", "off")
+	intruder.Spec.ParentRefs = []gwv1.ParentReference{
+		{Namespace: ptr(gwv1.Namespace("other")), Name: "web2"},
+		{Namespace: ptr(gwv1.Namespace("edge")), Name: "web"}}
+	intruder.Spec.Rules = []gwv1.HTTPRouteRule{to("app", prefix("/intruder"))}
+	proxy := testProxy("edge", "edge")
+	proxy.Spec.HostOwnership = "None"
+	proxy.Spec.GatewayHSTSDelegation = true
+	r, proxy, events := statefulWorldOf(t, proxy, []string{"a.example.com"}, &second,
+		tenantRoute("edge", "owner", "a.example.com", synKey+"hsts-max-age", "600"), intruder)
+	out := upstreamsOf(t, r, proxy)
+	if !strings.Contains(out, "max_age: 600\n") || strings.Contains(out, "hsts: \"off\"") {
+		t.Errorf("the owner's policy does not stand:\n%s", out)
+	}
+	if ev := eventsOf(events, "HostSettingConflict"); len(ev) != 1 {
+		t.Errorf("HostSettingConflict events %q, want one", ev)
+	}
+}
