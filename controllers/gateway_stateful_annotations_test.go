@@ -35,9 +35,9 @@ func statefulWorldOf(t *testing.T, proxy *synapsev1alpha1.SynapseProxy, hosts []
 	gw := gateway("edge", "web", listeners...)
 	gc := gwClass("edge", "edge", "edge")
 	all := []client.Object{proxy, &gc, &gw}
-	for _, ns := range []string{"apps", "other", "edge"} {
+	for _, ns := range []string{"aaa", "apps", "other", "edge"} {
 		all = append(all, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-		if ns != "edge" {
+		{
 			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "app"}}
 			svc.Spec.ClusterIP = "10.0.0.1"
 			all = append(all, svc)
@@ -138,6 +138,11 @@ func TestProxyGateway_UpstreamCAMissingWritesNoCA(t *testing.T) {
 	if ev := eventsOf(events, "UpstreamCAUnusable"); len(ev) != 1 {
 		t.Errorf("UpstreamCAUnusable events %q, want one", ev)
 	}
+	if got.UpstreamTLS == nil || got.UpstreamTLS.SNI == "" {
+		t.Errorf("route lost its HTTPS upstream or derived SNI: %+v", got.UpstreamTLS)
+	} else if got.UpstreamTLS.Verify != nil && !*got.UpstreamTLS.Verify {
+		t.Errorf("verification was turned off: %+v", got.UpstreamTLS)
+	}
 }
 
 func TestWriteRouteV2_EmptyUpstreamTLSIsNotWritten(t *testing.T) {
@@ -149,8 +154,8 @@ func TestWriteRouteV2_EmptyUpstreamTLSIsNotWritten(t *testing.T) {
 }
 
 func TestProxyGateway_HSTSIsWrittenForTheHost(t *testing.T) {
-	rt := tenantRoute("apps", "r", "a.example.com", synKey+"hsts-max-age", "600", synKey+"hsts-include-subdomains", "true")
-	bad := tenantRoute("apps", "bad", "b.example.com", synKey+"hsts-max-age", "soon")
+	rt := tenantRoute("edge", "r", "a.example.com", synKey+"hsts-max-age", "600", synKey+"hsts-include-subdomains", "true")
+	bad := tenantRoute("edge", "bad", "b.example.com", synKey+"hsts-max-age", "soon")
 	r, proxy, events := statefulWorld(t, []string{"a.example.com", "b.example.com"}, rt, bad)
 	out := upstreamsOf(t, r, proxy)
 	want := "    hsts:\n      max_age: 600\n      include_subdomains: true\n"
@@ -165,25 +170,43 @@ func TestProxyGateway_HSTSIsWrittenForTheHost(t *testing.T) {
 	}
 }
 
-// Another namespace's HTTPRoute on a host does not set its HSTS. (Under
-// hostOwnership Namespace, routes on one Gateway share the Gateway's claim and
-// are judged first-writer-wins, as on a standalone Gateway.)
+// An HTTPRoute of a namespace that does not own the host does not set its
+// HSTS, and cannot strip the owner's. The intruder's namespace sorts first, so
+// it would win a first-writer race.
 func TestProxyGateway_HSTSOfAHostOfAnotherNamespaceIsRefused(t *testing.T) {
-	for _, ownership := range []string{"None"} {
-		t.Run("ownership="+ownership, func(t *testing.T) {
-			owner := tenantRoute("apps", "owner", "a.example.com")
-			intruder := tenantRoute("other", "intruder", "a.example.com", synKey+"hsts-max-age", "1")
-			intruder.Spec.Rules = []gwv1.HTTPRouteRule{to("app", prefix("/other"))}
-			proxy := testProxy("edge", "edge")
-			proxy.Spec.HostOwnership = ownership
-			r, proxy, events := statefulWorldOf(t, proxy, []string{"a.example.com"}, owner, intruder)
-			if out := upstreamsOf(t, r, proxy); strings.Contains(out, "hsts:") {
-				t.Errorf("a namespace that does not own the host set its HSTS:\n%s", out)
-			}
-			if ev := eventsOf(events, "HostSettingConflict"); ownership == "None" && len(ev) != 1 {
-				t.Errorf("HostSettingConflict events %q, want one", ev)
-			}
-		})
+	// Under Namespace the host belongs to the Gateway's namespace; under None
+	// to the first namespace, in order, that programs a route on it.
+	for _, ownership := range []string{"Namespace", "None"} {
+		ownerNS, intruderNS := "edge", "aaa"
+		if ownership == "None" {
+			ownerNS, intruderNS = "aaa", "other"
+		}
+		for _, policy := range []string{"1", "off"} {
+			t.Run("ownership="+ownership+"/hsts="+policy, func(t *testing.T) {
+				// Under None the owner sets no HSTS, so only the ownership
+				// check, not first-writer-wins, can refuse the intruder.
+				owner := tenantRoute(ownerNS, "owner", "a.example.com", synKey+"hsts-max-age", "600")
+				if ownership == "None" {
+					owner = tenantRoute(ownerNS, "owner", "a.example.com")
+				}
+				key, val := synKey+"hsts-max-age", policy
+				if policy == "off" {
+					key, val = synKey+"hsts", "off"
+				}
+				intruder := tenantRoute(intruderNS, "intruder", "a.example.com", key, val)
+				intruder.Spec.Rules = []gwv1.HTTPRouteRule{to("app", prefix("/intruder"))}
+				proxy := testProxy("edge", "edge")
+				proxy.Spec.HostOwnership = ownership
+				r, proxy, events := statefulWorldOf(t, proxy, []string{"a.example.com"}, owner, intruder)
+				out := upstreamsOf(t, r, proxy)
+				if (ownership == "Namespace") != strings.Contains(out, "max_age: 600\n") || strings.Contains(out, "max_age: "+policy+"\n") || strings.Contains(out, "hsts: \"off\"") {
+					t.Errorf("the owner's policy does not stand:\n%s", out)
+				}
+				if ev := eventsOf(events, "HostSettingConflict"); len(ev) != 1 {
+					t.Errorf("HostSettingConflict events %q, want one", ev)
+				}
+			})
+		}
 	}
 }
 
@@ -249,7 +272,9 @@ lMckyl0bn/YUFgircz3UcTRYyKy9SKrFgQ==
 // What the proxy writes for HTTPRoutes that carry the CA, HSTS and sticky
 // annotations, pinned.
 func TestProxyGateway_StatefulAnnotationsOutputIsPinned(t *testing.T) {
-	r, proxy, _ := statefulWorld(t, []string{"ca.example.com", "hsts.example.com", "both.example.com", "plain.example.com"},
+	proxy := testProxy("edge", "edge")
+	proxy.Spec.HostOwnership = "None"
+	r, proxy, _ := statefulWorldOf(t, proxy, []string{"ca.example.com", "hsts.example.com", "both.example.com", "plain.example.com"},
 		tenantRoute("apps", "ca", "ca.example.com", httpsKey, "HTTPS", synKey+"upstream-tls-ca", "ca"),
 		tenantRoute("apps", "hsts", "hsts.example.com", synKey+"hsts-max-age", "600", synKey+"hsts-preload", "true"),
 		tenantRoute("apps", "both", "both.example.com", httpsKey, "HTTPS", synKey+"upstream-tls-ca", "ca",
