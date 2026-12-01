@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -78,6 +79,10 @@ func validProxy() *v1alpha1.SynapseProxy {
 	}
 }
 
+func serverThreads(v intstr.IntOrString) *v1alpha1.ProxyServerSpec {
+	return &v1alpha1.ProxyServerSpec{Threads: &v}
+}
+
 func mustCreate(t *testing.T, p *v1alpha1.SynapseProxy) {
 	t.Helper()
 	if err := k8s.Create(context.Background(), p); err != nil {
@@ -118,6 +123,10 @@ func TestSynapseProxy_FullSpecIsAccepted(t *testing.T) {
 	p.Spec.TLS = &v1alpha1.TLSSpec{Grade: "high"}
 	p.Spec.TrustedProxies = []string{"10.0.0.0/8", "fd00::/8"}
 	p.Spec.Logging = &v1alpha1.LoggingSpec{Level: "debug"}
+	threads, ws, pool, tasks := intstr.FromInt32(8), true, int32(256), int32(2)
+	p.Spec.Server = &v1alpha1.ProxyServerSpec{
+		Threads: &threads, WorkStealing: &ws, UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks,
+	}
 	p.Spec.Platform = &v1alpha1.PlatformSpec{
 		APIKeySecretRef: &v1alpha1.SecretKeyReference{Name: "synapse-credentials", Key: "API_KEY"},
 	}
@@ -142,6 +151,25 @@ func TestSynapseProxy_ListenerTCPMSSBoundsAreAccepted(t *testing.T) {
 			t.Errorf("tcpMSS = %v, want %d kept", p.Spec.Listeners[0].TCPMSS, mss)
 		}
 	}
+}
+
+func TestSynapseProxy_ServerBoundsAreAccepted(t *testing.T) {
+	for _, threads := range []intstr.IntOrString{intstr.FromInt32(1), intstr.FromInt32(1024), intstr.FromString("auto")} {
+		p := validProxy()
+		pool, tasks := int32(65536), int32(64)
+		p.Spec.Server = &v1alpha1.ProxyServerSpec{Threads: &threads, UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks}
+		mustCreate(t, p)
+		if p.Spec.Server == nil {
+			t.Fatal("spec.server was dropped")
+		}
+		if got := p.Spec.Server.Threads; got == nil || *got != threads {
+			t.Errorf("threads = %v, want %v kept", got, threads)
+		}
+	}
+	p := validProxy()
+	pool, tasks := int32(1), int32(1)
+	p.Spec.Server = &v1alpha1.ProxyServerSpec{UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks}
+	mustCreate(t, p)
 }
 
 func TestSynapseProxy_Rejects(t *testing.T) {
@@ -206,6 +234,51 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"a tcpMSS above 32767",
 			func(p *v1alpha1.SynapseProxy) { n := int32(32768); p.Spec.Listeners[0].TCPMSS = &n },
 			"spec.listeners[0].tcpMSS"},
+		{"threads of 0",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromInt32(0)) },
+			"spec.server.threads"},
+		{"threads of 1025",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromInt32(1025)) },
+			"spec.server.threads"},
+		{"threads of a string that is not auto",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("x")) },
+			"spec.server.threads"},
+		{"threads of the string \"0\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("0")) },
+			"spec.server.threads"},
+		{"threads of the string \"8\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("8")) },
+			"spec.server.threads"},
+		{"threads of the string \"AUTO\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("AUTO")) },
+			"spec.server.threads"},
+		{"threads of the string \" auto\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString(" auto")) },
+			"spec.server.threads"},
+		{"an upstreamKeepalivePoolSize of 0",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(0)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{UpstreamKeepalivePoolSize: &n}
+			},
+			"spec.server.upstreamKeepalivePoolSize"},
+		{"an upstreamKeepalivePoolSize of 65537",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(65537)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{UpstreamKeepalivePoolSize: &n}
+			},
+			"spec.server.upstreamKeepalivePoolSize"},
+		{"listenerTasksPerFD of 0",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(0)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{ListenerTasksPerFD: &n}
+			},
+			"spec.server.listenerTasksPerFD"},
+		{"listenerTasksPerFD of 65",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(65)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{ListenerTasksPerFD: &n}
+			},
+			"spec.server.listenerTasksPerFD"},
 		{"hostNetwork with a NodePort Service",
 			func(p *v1alpha1.SynapseProxy) {
 				p.Spec.HostNetwork = true

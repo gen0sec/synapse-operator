@@ -4,6 +4,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // SynapseProxy is a Synapse reverse proxy run by the operator. The operator
@@ -148,6 +149,11 @@ type SynapseProxySpec struct {
 	// +optional
 	ProxyProtocol *ProxyProtocolSpec `json:"proxyProtocol,omitempty"`
 
+	// Server tunes the embedded pingora server.
+	//
+	// +optional
+	Server *ProxyServerSpec `json:"server,omitempty"`
+
 	// Logging configures the proxy's own logs.
 	//
 	// +optional
@@ -273,6 +279,44 @@ type ProxyProtocolSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=60000
 	TimeoutMs *int32 `json:"timeoutMs,omitempty"`
+}
+
+// ProxyServerSpec tunes the embedded pingora server (proxy.server in Synapse).
+// Synapse reads these at start, so a change rolls the pods. Every field is
+// optional, and an unset one leaves Synapse's default.
+type ProxyServerSpec struct {
+	// Threads is how many request threads the listening service runs: an
+	// integer from 1 to 1024, or "auto" for the CPUs available to the
+	// process, which follows the container's CPU limit. A value above the CPU
+	// count is allowed; Synapse warns. Unset: when the container requests CPU
+	// and sets no CPU limit, the operator renders the request rounded up
+	// (500m gives 1); otherwise nothing is rendered and Synapse uses "auto".
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? (self >= 1 && self <= 1024) : self == 'auto'",message="threads must be an integer from 1 to 1024, or \"auto\""
+	Threads *intstr.IntOrString `json:"threads,omitempty"`
+
+	// WorkStealing lets a service thread run the tasks of another. Unset
+	// leaves Synapse's default (true).
+	//
+	// +optional
+	WorkStealing *bool `json:"workStealing,omitempty"`
+
+	// UpstreamKeepalivePoolSize is how many idle upstream connections are
+	// kept for reuse. Unset leaves Synapse's default (128).
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65536
+	UpstreamKeepalivePoolSize *int32 `json:"upstreamKeepalivePoolSize,omitempty"`
+
+	// ListenerTasksPerFD is how many accept tasks run per listening socket.
+	// Unset leaves Synapse's default (1).
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	ListenerTasksPerFD *int32 `json:"listenerTasksPerFD,omitempty"`
 }
 
 // LoggingSpec configures the proxy's own logs.
