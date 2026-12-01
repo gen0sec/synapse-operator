@@ -159,12 +159,43 @@ type SynapseAgentSpec struct {
 	// +optional
 	IDS *AgentIDSSpec `json:"ids,omitempty"`
 
+	// Snippet runs Lua snippets from a ConfigMap in the flow phase. A snippet
+	// Synapse cannot load is logged, and Synapse runs without snippets. Set
+	// snippet.required in spec.config to make that a failed start instead.
+	//
+	// +optional
+	Snippet *AgentSnippet `json:"snippet,omitempty"`
+
 	// Config holds Synapse settings the fields above do not model, in the
 	// shape of Synapse's own configuration file. A key that a field above or
 	// the operator itself sets is refused, not overridden.
 	//
 	// +optional
 	Config *runtime.RawExtension `json:"config,omitempty"`
+
+	TagSelectors `json:",inline"`
+}
+
+// TagSelectors are the rule tag selectors of an agent.
+type TagSelectors struct {
+	// Tags limit the rules the agent loads to those with a matching tag. Each
+	// entry is an exact tag or a prefix ending in * (web-*). Empty means no
+	// include filter. Tags are lowercase letters, digits, _ and -, up to 64
+	// characters before the *. A change restarts the agent pods.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9_-]{1,64}\*?$`
+	Tags []string `json:"tags,omitempty"`
+
+	// ExcludeTags drop the rules with a matching tag. Same syntax as tags.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9_-]{1,64}\*?$`
+	ExcludeTags []string `json:"excludeTags,omitempty"`
 }
 
 // AgentPlatformSpec connects the agent to the Gen0Sec platform.

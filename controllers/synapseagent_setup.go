@@ -37,6 +37,9 @@ const (
 	agentRuleSecretIndex    = "spec.ids.rules.secretRef.name"
 )
 
+// agentSnippetConfigMapIndex is the same for the ConfigMap of spec.snippet.
+const agentSnippetConfigMapIndex = "spec.snippet.flowByAxon.configMapRef.name"
+
 // agentAPIKeySecretIndex indexes SynapseAgents by the Secret their API key
 // comes from, so a change to that Secret finds the agents that read it.
 const agentAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
@@ -100,6 +103,17 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return err
 		}
 	}
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseAgent{}, agentSnippetConfigMapIndex,
+		func(obj client.Object) []string {
+			a := obj.(*synapsev1alpha1.SynapseAgent)
+			if a.Spec.Snippet == nil {
+				return nil
+			}
+			return []string{a.Spec.Snippet.FlowByAxon.ConfigMapRef.Name}
+		})
+	if err != nil {
+		return err
+	}
 	// What an agent reads is the user's, not the agent's, so it is found
 	// through an index rather than through ownership.
 	readersOf := func(kind string, indexes ...string) handler.EventHandler {
@@ -135,7 +149,7 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&corev1.Secret{}).
 		Watches(&corev1.Secret{}, readersOf("Secret", agentAPIKeySecretIndex, agentRuleSecretIndex)).
-		Watches(&corev1.ConfigMap{}, readersOf("ConfigMap", agentRuleConfigMapIndex), builder.OnlyMetadata).
+		Watches(&corev1.ConfigMap{}, readersOf("ConfigMap", agentRuleConfigMapIndex, agentSnippetConfigMapIndex), builder.OnlyMetadata).
 		Watches(&corev1.Node{}, followCluster, builder.WithPredicates(agentNodePredicate())).
 		Watches(&corev1.Service{}, followCluster, builder.WithPredicates(agentServicePredicate())).
 		Complete(r)

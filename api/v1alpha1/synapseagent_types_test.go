@@ -207,6 +207,57 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 				a.Spec.Capture = &v1alpha1.AgentCaptureSpec{ObserveInterfaces: []string{""}}
 			},
 			"spec.capture.observeInterfaces"},
+		{"an uppercase tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"Web"} },
+			"spec.tags"},
+		{"a tag with a space",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"a b"} },
+			"spec.tags"},
+		{"a bare star tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"*"} },
+			"spec.tags"},
+		{"a double star tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"web**"} },
+			"spec.tags"},
+		{"a 65-character tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{strings.Repeat("a", 65)} },
+			"spec.tags"},
+		{"a 65-character selector stem",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{strings.Repeat("a", 65) + "*"} },
+			"spec.tags"},
+		{"65 tags",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = manyTags(65) },
+			"spec.tags"},
+		{"a duplicate tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Tags = []string{"web", "web"} },
+			"Duplicate value"},
+		{"an invalid exclude tag",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.ExcludeTags = []string{"Web"} },
+			"spec.excludeTags"},
+		{"65 exclude tags",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.ExcludeTags = manyTags(65) },
+			"spec.excludeTags"},
+		{"a snippet without flowByAxon",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = &v1alpha1.AgentSnippet{} },
+			"spec.snippet.flowByAxon"},
+		{"a snippet phase with an empty ConfigMap name",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("", "a.lua") },
+			"spec.snippet.flowByAxon.configMapRef.name"},
+		{"a snippet phase with no keys",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips") },
+			"spec.snippet.flowByAxon.keys"},
+		{"17 snippet keys",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", manyTags(17)...) },
+			"spec.snippet.flowByAxon.keys"},
+		{"an empty snippet key",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", "") },
+			"spec.snippet.flowByAxon.keys"},
+		{"a 254-character snippet key",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", strings.Repeat("k", 254)) },
+			"spec.snippet.flowByAxon.keys"},
+		{"a duplicate snippet key",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", "a.lua", "a.lua") },
+			"Duplicate value"},
 		{"a config that is not an object",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Config = &runtime.RawExtension{Raw: []byte(`"mode: agent"`)} },
 			"spec.config"},
@@ -237,6 +288,21 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 
 func eveLogging(e v1alpha1.EveLogSpec) *v1alpha1.AgentLoggingSpec {
 	return &v1alpha1.AgentLoggingSpec{Eve: &e}
+}
+
+func manyTags(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("t%d", i)
+	}
+	return out
+}
+
+func TestSynapseAgent_AcceptsTags(t *testing.T) {
+	a := validAgent()
+	a.Spec.Tags = append(manyTags(63), "web-*")
+	a.Spec.ExcludeTags = []string{"a", "x_y-9", "prefix-*", strings.Repeat("a", 64), strings.Repeat("b", 64) + "*"}
+	mustCreateAgent(t, a)
 }
 
 // The Go type always sends enabled, so a missing one needs raw JSON.
@@ -529,4 +595,18 @@ func TestSynapseAgent_AcceptsCaptureObserver(t *testing.T) {
 			mustCreateAgent(t, a)
 		})
 	}
+}
+
+func snippetOf(configMap string, keys ...string) *v1alpha1.AgentSnippet {
+	return &v1alpha1.AgentSnippet{FlowByAxon: v1alpha1.SnippetPhase{
+		ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap},
+		Keys:         keys,
+	}}
+}
+
+func TestSynapseAgent_AcceptsSnippet(t *testing.T) {
+	a := validAgent()
+	a.Spec.Snippet = snippetOf("snips", manyTags(15)...)
+	a.Spec.Snippet.FlowByAxon.Keys = append(a.Spec.Snippet.FlowByAxon.Keys, strings.Repeat("k", 253))
+	mustCreateAgent(t, a)
 }

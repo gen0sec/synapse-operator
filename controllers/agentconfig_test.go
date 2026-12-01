@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -29,6 +30,13 @@ func agentForConfig(mutate ...func(*synapsev1alpha1.SynapseAgentSpec)) *synapsev
 func withEve(e synapsev1alpha1.EveLogSpec) func(*synapsev1alpha1.SynapseAgentSpec) {
 	return func(s *synapsev1alpha1.SynapseAgentSpec) {
 		s.Logging = &synapsev1alpha1.AgentLoggingSpec{Eve: &e}
+	}
+}
+
+func withTags(tags, exclude []string) func(*synapsev1alpha1.SynapseAgentSpec) {
+	return func(s *synapsev1alpha1.SynapseAgentSpec) {
+		s.Tags = tags
+		s.ExcludeTags = exclude
 	}
 }
 
@@ -86,6 +94,7 @@ func TestRenderAgentConfig_Golden(t *testing.T) {
 				PolicyEdges: &synapsev1alpha1.AgentPolicyEdgesSpec{Enabled: boolPtr(true)},
 			}
 		})},
+		"tags":       {Agent: agentForConfig(withTags([]string{"web-*", "db"}, []string{"canary"}))},
 		"cni-cilium": {Agent: agentForConfig(withCapture(synapsev1alpha1.AgentCaptureSpec{CNI: "cilium"}))},
 		"cni-bridge": {Agent: agentForConfig(withCapture(synapsev1alpha1.AgentCaptureSpec{CNI: "bridge"}))},
 		"cni-override": {Agent: agentForConfig(withCapture(synapsev1alpha1.AgentCaptureSpec{
@@ -224,6 +233,8 @@ func TestRenderAgentConfig_OwnedKeys(t *testing.T) {
 		"ids.enabled":               {`{"ids": {"enabled": false}}`, "spec.config.ids.enabled", "spec.ids.enabled"},
 		"ids.enforce_block":         {`{"ids": {"enforce_block": true}}`, "spec.config.ids.enforce_block", "spec.ids.enforceBlock"},
 		"ids.address_vars.HOME_NET": {`{"ids": {"address_vars": {"HOME_NET": "[10.0.0.0/8]"}}}`, "spec.config.ids.address_vars.HOME_NET", "spec.ids.homeNet"},
+		"tags":                      {`{"tags": ["a"]}`, "spec.config.tags", "spec.tags"},
+		"exclude_tags":              {`{"exclude_tags": ["a"]}`, "spec.config.exclude_tags", "spec.excludeTags"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -351,8 +362,10 @@ func TestRenderAgentConfig_RestartHash(t *testing.T) {
 		"ids.enabled": func(s *synapsev1alpha1.SynapseAgentSpec) {
 			s.IDS = &synapsev1alpha1.AgentIDSSpec{Enabled: boolPtr(false)}
 		},
-		"ids.snaplen": agentRawConfig(`{"ids": {"snaplen": 1500}}`),
-		"telemetry":   agentRawConfig(`{"telemetry": {"enabled": true}}`),
+		"tags":         withTags([]string{"web"}, nil),
+		"exclude_tags": withTags(nil, []string{"web"}),
+		"ids.snaplen":  agentRawConfig(`{"ids": {"snaplen": 1500}}`),
+		"telemetry":    agentRawConfig(`{"telemetry": {"enabled": true}}`),
 	}
 	for name, mutate := range restart {
 		t.Run("restart "+name, func(t *testing.T) {
@@ -634,6 +647,47 @@ func TestRenderAgentConfig_ClusterDefault(t *testing.T) {
 	if string(renderAgentOK(t, AgentConfigInput{Agent: a}).YAML) != string(renderAgentOK(t, AgentConfigInput{Agent: a, ClusterID: "prod-eu"}).YAML) {
 		t.Error("the operator's id changed the config of an agent without identity enabled")
 	}
+}
+
+func wantList(t *testing.T, tree map[string]any, path string, want []any) {
+	t.Helper()
+	got, ok := at(tree, path)
+	if !ok || !reflect.DeepEqual(got, want) {
+		t.Errorf("%s = %v (present %v), want %v", path, got, ok, want)
+	}
+}
+
+func TestRenderAgentConfig_Tags(t *testing.T) {
+	tree := func(mutate ...func(*synapsev1alpha1.SynapseAgentSpec)) map[string]any {
+		return agentTree(t, AgentConfigInput{Agent: agentForConfig(mutate...)})
+	}
+
+	t.Run("unset renders neither key", func(t *testing.T) {
+		tr := tree()
+		wantAbsent(t, tr, "tags")
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("empty lists render neither key", func(t *testing.T) {
+		tr := tree(withTags([]string{}, []string{}))
+		wantAbsent(t, tr, "tags")
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("tags alone", func(t *testing.T) {
+		tr := tree(withTags([]string{"web-*", "db"}, nil))
+		wantList(t, tr, "tags", []any{"web-*", "db"})
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("exclude tags alone", func(t *testing.T) {
+		tr := tree(withTags(nil, []string{"canary"}))
+		wantAbsent(t, tr, "tags")
+		wantList(t, tr, "exclude_tags", []any{"canary"})
+	})
+	t.Run("a raw key is refused", func(t *testing.T) {
+		_, err := RenderAgentConfig(AgentConfigInput{Agent: agentForConfig(withTags([]string{"a"}, nil), agentRawConfig(`{"tags": ["b"]}`))})
+		if err == nil || !strings.Contains(err.Error(), "spec.config.tags") {
+			t.Errorf("err = %v, want it to name spec.config.tags", err)
+		}
+	})
 }
 
 func TestRenderAgentConfig_PolicyEdges(t *testing.T) {

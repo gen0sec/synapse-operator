@@ -1061,6 +1061,15 @@ spec:
                   the operator itself sets is refused, not overridden.
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              excludeTags:
+                description: ExcludeTags drop the rules with a matching tag. Same
+                  syntax as tags.
+                items:
+                  pattern: ^[a-z0-9_-]{1,64}\*?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
               hostNetwork:
                 description: |-
                   HostNetwork runs the agent pods in the network namespace of their node.
@@ -1381,6 +1390,60 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              snippet:
+                description: |-
+                  Snippet runs Lua snippets from a ConfigMap in the flow phase. A snippet
+                  Synapse cannot load is logged, and Synapse runs without snippets. Set
+                  snippet.required in spec.config to make that a failed start instead.
+                properties:
+                  flowByAxon:
+                    description: FlowByAxon is the snippets that run on every flow
+                      event.
+                    properties:
+                      configMapRef:
+                        description: |-
+                          ConfigMapRef names the ConfigMap, in the namespace of the resource,
+                          that holds the snippets.
+                        properties:
+                          name:
+                            description: Name is the name of the object.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      keys:
+                        description: |-
+                          Keys lists the keys to load, in run order. A key the ConfigMap lacks is
+                          an error. Synapse loads at most 16 files per phase, and the operator
+                          takes at most 256 KiB of each.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                    required:
+                    - configMapRef
+                    - keys
+                    type: object
+                required:
+                - flowByAxon
+                type: object
+              tags:
+                description: |-
+                  Tags limit the rules the agent loads to those with a matching tag. Each
+                  entry is an exact tag or a prefix ending in * (web-*). Empty means no
+                  include filter. Tags are lowercase letters, digits, _ and -, up to 64
+                  characters before the *. A change restarts the agent pods.
+                items:
+                  pattern: ^[a-z0-9_-]{1,64}\*?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
               tolerations:
                 default:
                 - operator: Exists

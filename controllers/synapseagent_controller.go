@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -157,6 +158,15 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
+	snippets, reason, message, err := resolveSnippetFiles(ctx, r.ruleReader(), agent)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
 	// A typed homeNet is rendered as it is written; the cluster is read only
 	// when there is none.
 	homeNet := ""
@@ -171,12 +181,12 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
-	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules)})
+	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules), SnippetFiles: agentRuleFileNames(snippets)})
 	if err != nil {
 		o.invalid(ReasonInvalidConfig, err.Error())
 		return o, nil
 	}
-	if reason, message := checkAgentSecretSize(cfg.YAML, rules); reason != "" {
+	if reason, message := checkAgentSecretSize(cfg.YAML, rules, snippets); reason != "" {
 		o.invalid(reason, message)
 		return o, nil
 	}
@@ -187,7 +197,7 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 	o.eastWest, o.eastWestKnown = eastWestCondition(agent, cfg.YAML), true
 
 	objects := []client.Object{
-		buildAgentConfigSecret(agent, cfg.YAML, rules...),
+		buildAgentConfigSecret(agent, cfg.YAML, append(slices.Clone(rules), snippets...)...),
 		buildAgentServiceAccount(agent),
 		buildAgentDaemonSet(agent, cfg.RestartHash),
 	}

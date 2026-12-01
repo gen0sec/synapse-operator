@@ -201,6 +201,23 @@ func TestAgent_FollowsItsInputs(t *testing.T) {
 	change(t, e.k8s, ruleSecret, func() { ruleSecret.Data["s.rules"] = []byte("from-secret-2") })
 	ruleFile("an edit of the rule Secret is followed", "from-secret-2")
 
+	// The snippet ConfigMap is a reader index of its own: its late arrival and
+	// its edits reach the agent through the same watch.
+	e.edit(a, withSnippet("cm-snippets", "flow.lua"))
+	eventually(t, "a missing snippet source is reported", func() string {
+		if err := e.k8s.Get(ctx, e.key(), a); err != nil {
+			return err.Error()
+		}
+		if c := meta.FindStatusCondition(a.Status.Conditions, ConditionConfigValid); c == nil || c.Reason != ReasonSnippetSourceNotFound {
+			return fmt.Sprintf("ConfigValid is %+v", c)
+		}
+		return ""
+	})
+	snippets := e.ruleConfigMap("cm-snippets", map[string]string{"flow.lua": "-- snippet-1"})
+	ruleFile("the snippet ConfigMap's arrival is followed", "-- snippet-1")
+	change(t, e.k8s, snippets, func() { snippets.Data["flow.lua"] = "-- snippet-2" })
+	ruleFile("an edit of the snippet ConfigMap is followed", "-- snippet-2")
+
 	e.createNode(testNode("agent-follow-node", "192.0.2.201", "198.51.100.0/24"))
 	configHas("a node joining is followed", "192.0.2.201/32")
 
