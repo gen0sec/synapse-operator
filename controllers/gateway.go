@@ -370,6 +370,11 @@ func (r *IngressReconciler) gwBackend(routeNS string, br gwv1.HTTPBackendRef) (s
 // ruleServiceNames lists the distinct Service names of the backends of rule
 // that get traffic, in order.
 func (r *IngressReconciler) ruleServiceNames(rt *gwv1.HTTPRoute, rule gwv1.HTTPRouteRule) []string {
+	return serviceNames(rt, rule, r.ClusterDomain)
+}
+
+// serviceNames is ruleServiceNames for a cluster domain.
+func serviceNames(rt *gwv1.HTTPRoute, rule gwv1.HTTPRouteRule, clusterDomain string) []string {
 	var names []string
 	for _, br := range rule.BackendRefs {
 		if br.Weight != nil && *br.Weight <= 0 {
@@ -379,7 +384,7 @@ func (r *IngressReconciler) ruleServiceNames(rt *gwv1.HTTPRoute, rule gwv1.HTTPR
 		if !ok {
 			continue
 		}
-		fqdn := serviceFQDN(ns, name, r.ClusterDomain)
+		fqdn := serviceFQDN(ns, name, clusterDomain)
 		if !slices.Contains(names, fqdn) {
 			names = append(names, fqdn)
 		}

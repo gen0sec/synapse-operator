@@ -859,6 +859,27 @@ func (r *IngressReconciler) reportRouteSwitches(ctx context.Context, obj client.
 	}
 }
 
+// reportUnsupportedAnnotations says which annotations of an HTTPRoute were
+// refused, each with what to use instead. The route is served without them.
+func (r *IngressReconciler) reportUnsupportedAnnotations(ctx context.Context, obj client.Object, refused []string) {
+	for _, why := range refused {
+		ctrl.LoggerFrom(ctx).Info("annotation not supported on an HTTPRoute",
+			"annotation", why, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, "AnnotationNotSupported",
+			"annotation %s; it is ignored", why)
+	}
+}
+
+// reportGatewayEvents raises the warnings the translation found for the
+// annotations of an HTTPRoute.
+func (r *IngressReconciler) reportGatewayEvents(ctx context.Context, obj client.Object, events []gwEvent) {
+	for _, e := range events {
+		ctrl.LoggerFrom(ctx).Info("annotation of an HTTPRoute not carried out",
+			"reason", e.reason, "detail", e.message, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, e.reason, "%s", e.message)
+	}
+}
+
 // canonicalRegexPath returns the regex path as Synapse's engine will read it.
 // An expression it cannot compile is reported as UnsupportedMatch on obj and
 // not returned: one such expression makes Synapse refuse the whole file.

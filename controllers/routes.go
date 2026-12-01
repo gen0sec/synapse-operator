@@ -1467,7 +1467,7 @@ func writeRouteV2(b *strings.Builder, rc *routeCfg) {
 	default:
 		b.WriteString("        ssl_enabled: false\n")
 	}
-	if t := rc.upstreamTLS; t != nil {
+	if t := rc.upstreamTLS; t != nil && (t.verify != nil || t.sni != "" || t.ca != "") {
 		b.WriteString("        upstream_tls:\n")
 		writeUpstreamTLSFields(b, "          ", t)
 	}
