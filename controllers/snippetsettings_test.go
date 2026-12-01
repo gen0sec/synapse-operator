@@ -57,7 +57,7 @@ var snippetFieldCases = []struct {
 		`{"snippet": {"flow_by_axon": {"allow_block": false}}}`},
 	{"flow filters", "snippet.flow_by_axon.filters", map[string]any{"scanner": "ids.score ge 50"},
 		func(_ *synapsev1alpha1.SnippetSettings, _, f *synapsev1alpha1.SnippetPhase) {
-			f.Filters = map[string]string{"scanner": "ids.score ge 50"}
+			f.Filters = map[string]synapsev1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
 		},
 		`{"snippet": {"flow_by_axon": {"filters": {"x": "tcp.dst_port eq 1"}}}}`},
 }
@@ -211,7 +211,7 @@ func fullSettings(s *synapsev1alpha1.SnippetSettings, _, f *synapsev1alpha1.Snip
 	f.InstructionLimit = ptr(int64(500000))
 	f.DeadlineMs = ptr(int64(80))
 	f.AllowBlock = ptr(true)
-	f.Filters = map[string]string{"scanner": "ids.score ge 50", "risky": "tcp.dst_port eq 443"}
+	f.Filters = map[string]synapsev1alpha1.FilterExpression{"scanner": "ids.score ge 50", "risky": "tcp.dst_port eq 443"}
 }
 
 func TestRenderProxyConfig_SnippetSettings(t *testing.T) {

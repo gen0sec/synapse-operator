@@ -288,6 +288,27 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 		{"a shared dict with no entries",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 0)) },
 			"spec.snippet.sharedDicts[0].entries"},
+		{"a memory limit above the cap",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.MemoryLimitMB = ptr.To(int64(4097)) }) },
+			"spec.snippet.memoryLimitMB"},
+		{"a shared dict above the entries cap",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 10000001)) },
+			"spec.snippet.sharedDicts[0].entries"},
+		{"an empty filter expression",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.Filters = map[string]v1alpha1.FilterExpression{"x": ""} }) },
+			"spec.snippet.flowByAxon.filters"},
+		{"a filter expression of 4097 characters",
+			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.Filters = map[string]v1alpha1.FilterExpression{"x": v1alpha1.FilterExpression(strings.Repeat("a", 4097))} }) },
+			"spec.snippet.flowByAxon.filters"},
+		{"65 filters",
+			func(a *v1alpha1.SynapseAgent) {
+				f := map[string]v1alpha1.FilterExpression{}
+				for i := range 65 {
+					f[fmt.Sprintf("f%d", i)] = "tcp.dst_port eq 1"
+				}
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.Filters = f })
+			},
+			"spec.snippet.flowByAxon.filters"},
 		{"two shared dicts of one name",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 1), sharedDict("seen", 2)) },
 			"Duplicate value"},
@@ -657,13 +678,13 @@ func TestSynapseAgent_AcceptsSnippetSettings(t *testing.T) {
 	a.Spec.Snippet = snippetWith(
 		func(sn *v1alpha1.AgentSnippet) {
 			sn.Required, sn.HotReload = ptr.To(true), ptr.To(false)
-			sn.ReloadDebounceMs, sn.MemoryLimitMB = ptr.To(int64(0)), ptr.To(int64(1))
+			sn.ReloadDebounceMs, sn.MemoryLimitMB = ptr.To(int64(0)), ptr.To(int64(4096))
 			sn.DeadlineMs, sn.BreakerThreshold = ptr.To(int64(0)), ptr.To(int32(0))
 			sn.FlowByAxon.InstructionLimit, sn.FlowByAxon.DeadlineMs = ptr.To(int64(1)), ptr.To(int64(0))
 			sn.FlowByAxon.AllowBlock = ptr.To(true)
-			sn.FlowByAxon.Filters = map[string]string{"scanner": "ids.score ge 50"}
+			sn.FlowByAxon.Filters = map[string]v1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
 		},
-		sharedDict("Watch_list-1", 1), sharedDict("seen", 100000),
+		sharedDict("Watch_list-1", 1), sharedDict("seen", 10000000),
 	)
 	want := a.Spec.Snippet.DeepCopy()
 	mustCreateAgent(t, a)

@@ -525,7 +525,7 @@ func (in *SnippetPhase) DeepCopyInto(out *SnippetPhase) {
 	}
 	if in.Filters != nil {
 		in, out := &in.Filters, &out.Filters
-		*out = make(map[string]string, len(*in))
+		*out = make(map[string]FilterExpression, len(*in))
 		for key, val := range *in {
 			(*out)[key] = val
 		}

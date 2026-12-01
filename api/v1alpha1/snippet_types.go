@@ -45,8 +45,16 @@ type SnippetPhase struct {
 	// accessByAxon.
 	//
 	// +optional
-	Filters map[string]string `json:"filters,omitempty"`
+	// +kubebuilder:validation:MaxProperties=64
+	Filters map[string]FilterExpression `json:"filters,omitempty"`
 }
+
+// FilterExpression is a wirefilter expression. Synapse rejects an empty one
+// when it loads the snippets, and then runs without them.
+//
+// +kubebuilder:validation:MinLength=1
+// +kubebuilder:validation:MaxLength=4096
+type FilterExpression string
 
 // SharedDict declares a dictionary that every snippet of every phase shares.
 //
@@ -63,6 +71,7 @@ type SharedDict struct {
 	// in bytes.
 	//
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10000000
 	Entries int64 `json:"entries"`
 }
 
@@ -96,6 +105,7 @@ type SnippetSettings struct {
 	//
 	// +optional
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4096
 	MemoryLimitMB *int64 `json:"memoryLimitMB,omitempty"`
 
 	// DeadlineMs is the wall-clock budget of one call, in milliseconds, for

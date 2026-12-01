@@ -1440,11 +1440,17 @@ spec:
                         type: integer
                       filters:
                         additionalProperties:
+                          description: |-
+                            FilterExpression is a wirefilter expression. Synapse rejects an empty one
+                            when it loads the snippets, and then runs without them.
+                          maxLength: 4096
+                          minLength: 1
                           type: string
                         description: |-
                           Filters names wirefilter expressions that a flow snippet asks for with
                           axon.filter(name). The flow phase only: Synapse refuses them under
                           accessByAxon.
+                        maxProperties: 64
                         type: object
                       instructionLimit:
                         description: |-
@@ -1481,6 +1487,7 @@ spec:
                       MemoryLimitMB caps the Lua heap of one VM, in MiB. Each worker thread
                       has one VM per phase.
                     format: int64
+                    maximum: 4096
                     minimum: 1
                     type: integer
                   reloadDebounceMs:
@@ -1508,6 +1515,7 @@ spec:
                             Entries is the capacity of the dictionary, counted in entries and not
                             in bytes.
                           format: int64
+                          maximum: 10000000
                           minimum: 1
                           type: integer
                         name:

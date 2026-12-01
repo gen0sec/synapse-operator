@@ -59,7 +59,7 @@ func snippetSettings(s synapsev1alpha1.SnippetSettings, access, flow *synapsev1a
 		if len(p.phase.Filters) > 0 {
 			filters := make(map[string]any, len(p.phase.Filters))
 			for name, expr := range p.phase.Filters {
-				filters[name] = expr
+				filters[name] = string(expr)
 			}
 			add(base+"filters", filters)
 		}

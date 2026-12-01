@@ -766,7 +766,7 @@ func proxySnippetOf(configMap string, keys ...string) *v1alpha1.SnippetPhase {
 }
 
 func withFilters(p *v1alpha1.SnippetPhase) *v1alpha1.SnippetPhase {
-	p.Filters = map[string]string{"scanner": "ids.score ge 50"}
+	p.Filters = map[string]v1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
 	return p
 }
 
@@ -779,7 +779,7 @@ func TestSynapseProxy_AcceptsSnippetSettings(t *testing.T) {
 	p := validProxy()
 	access, flow := proxySnippetOf("snips", "a.lua"), proxySnippetOf("snips", "f.lua")
 	access.InstructionLimit, access.DeadlineMs, access.AllowBlock = ptr.To(int64(1)), ptr.To(int64(0)), ptr.To(false)
-	flow.Filters = map[string]string{"scanner": "ids.score ge 50"}
+	flow.Filters = map[string]v1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
 	p.Spec.Snippet = &v1alpha1.ProxySnippet{AccessByAxon: access, FlowByAxon: flow}
 	p.Spec.Snippet.Required, p.Spec.Snippet.MemoryLimitMB = ptr.To(true), ptr.To(int64(32))
 	p.Spec.Snippet.SharedDicts = []v1alpha1.SharedDict{{Name: "seen", Entries: 10}}
