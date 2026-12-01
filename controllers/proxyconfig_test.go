@@ -140,6 +140,11 @@ func TestRenderProxyConfig_Golden(t *testing.T) {
 				Threads: &threads, WorkStealing: &ws, UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks,
 			}
 		})},
+		"snippet": {
+			Proxy:              proxyForConfig(withProxySnippet("access-snips", "flow-snips", []string{"a.lua", "b.lua"}, []string{"f.lua"})),
+			AccessSnippetFiles: []string{"axon.access.0.a.0123456789ab.lua", "axon.access.1.b.ba9876543210.lua"},
+			FlowSnippetFiles:   []string{"axon.flow.0.f.00ff00ff00ff.lua"},
+		},
 		// Values that a careless YAML round trip would change.
 		"scalars-survive": {Proxy: proxyForConfig(rawConfig(`{
 			"proxy": {"tunnel_max_bytes": 18446744073709551615, "tunnel_max_lifetime_secs": 9007199254740993},

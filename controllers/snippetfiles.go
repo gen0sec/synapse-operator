@@ -59,27 +59,52 @@ func resolveSnippetFiles(ctx context.Context, configMaps client.Reader, agent *s
 	if agent.Spec.Snippet == nil {
 		return nil, "", "", nil
 	}
-	const at = "spec.snippet.flowByAxon"
-	phase := agent.Spec.Snippet.FlowByAxon
-	ref := phase.ConfigMapRef
-	kind, name, data, reason, message, err := readRuleSource(ctx, ruleReaders{configMaps: configMaps},
-		agent, synapsev1alpha1.AgentIDSRuleSource{ConfigMapRef: &ref})
+	return resolveSnippetPhase(ctx, configMaps, agent.Namespace, "spec.snippet.flowByAxon", "flow", agent.Spec.Snippet.FlowByAxon)
+}
+
+// resolveProxySnippetFiles is resolveSnippetFiles for the phases of
+// spec.snippet that a proxy sets.
+func resolveProxySnippetFiles(ctx context.Context, configMaps client.Reader, proxy *synapsev1alpha1.SynapseProxy) (access, flow []agentRuleFile, reason, message string, err error) {
+	sn := proxy.Spec.Snippet
+	if sn == nil {
+		return nil, nil, "", "", nil
+	}
+	if sn.AccessByAxon != nil {
+		access, reason, message, err = resolveSnippetPhase(ctx, configMaps, proxy.Namespace, "spec.snippet.accessByAxon", "access", *sn.AccessByAxon)
+		if err != nil || reason != "" {
+			return nil, nil, reason, message, err
+		}
+	}
+	if sn.FlowByAxon != nil {
+		flow, reason, message, err = resolveSnippetPhase(ctx, configMaps, proxy.Namespace, "spec.snippet.flowByAxon", "flow", *sn.FlowByAxon)
+		if err != nil || reason != "" {
+			return nil, nil, reason, message, err
+		}
+	}
+	return access, flow, "", "", nil
+}
+
+// resolveSnippetPhase reads one phase's ConfigMap. at is the path of the
+// phase in the message, and name is the phase in the file names.
+func resolveSnippetPhase(ctx context.Context, configMaps client.Reader, namespace, at, name string, phase synapsev1alpha1.SnippetPhase) (files []agentRuleFile, reason, message string, err error) {
+	cm := phase.ConfigMapRef.Name
+	data, found, err := readConfigMapData(ctx, configMaps, namespace, cm)
 	if err != nil {
 		return nil, "", "", err
 	}
-	if reason != "" {
-		return nil, ReasonSnippetSourceNotFound, at + ".configMapRef: " + message, nil
+	if !found {
+		return nil, ReasonSnippetSourceNotFound, fmt.Sprintf("%s.configMapRef: ConfigMap %q not found", at, cm), nil
 	}
 	for i, k := range phase.Keys {
 		content, ok := data[k]
 		if !ok {
-			return nil, ReasonSnippetKeyNotFound, fmt.Sprintf("%s.keys: %s %q has no key %q", at, kind, name, k), nil
+			return nil, ReasonSnippetKeyNotFound, fmt.Sprintf("%s.keys: ConfigMap %q has no key %q", at, cm, k), nil
 		}
 		if len(content) > snippetFileLimit {
 			return nil, ReasonSnippetTooLarge, fmt.Sprintf("%s.keys: key %q is %d KiB, over the limit of %d KiB per snippet file",
 				at, k, (len(content)+1023)>>10, snippetFileLimit>>10), nil
 		}
-		files = append(files, agentRuleFile{Name: snippetFileName("flow", i, k, content), Data: content})
+		files = append(files, agentRuleFile{Name: snippetFileName(name, i, k, content), Data: content})
 	}
 	return files, "", "", nil
 }

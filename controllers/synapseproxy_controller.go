@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +57,9 @@ const proxyFieldOwner = "synapse-operator"
 // comes from, so a change to that Secret finds the proxies that read it.
 const proxyAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
 
+// proxySnippetConfigMapIndex is the same for the ConfigMaps of spec.snippet.
+const proxySnippetConfigMapIndex = "spec.snippet.configMapRef.name"
+
 // collisionRetry is how often an object that is in the way is looked at
 // again. Nothing watches objects the proxy does not own.
 const collisionRetry = time.Minute
@@ -81,6 +85,10 @@ type SynapseProxyReconciler struct {
 	client.Client
 	// Recorder emits Events on the SynapseProxy. May be nil.
 	Recorder record.EventRecorder
+	// RuleReader reads the ConfigMaps of spec.snippet. They are the user's
+	// and not the proxy's, so they are read live and not cached whole. Nil
+	// means Client.
+	RuleReader client.Reader
 }
 
 // proxyOutcome is what one reconcile concluded, to be written to status.
@@ -140,10 +148,27 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return o, nil
 	}
 
-	cfg, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxy, APIKey: apiKey})
+	access, flow, reason, message, err := resolveProxySnippetFiles(ctx, r.ruleReader(), proxy)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
+	cfg, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxy, APIKey: apiKey,
+		AccessSnippetFiles: agentRuleFileNames(access), FlowSnippetFiles: agentRuleFileNames(flow)})
 	if len(errs) > 0 {
 		o.invalid(ReasonInvalidConfig, errs.ToAggregate().Error())
 		return o, nil
+	}
+	snippets := append(slices.Clone(access), flow...)
+	if len(snippets) > 0 {
+		if reason, message := checkProxySecretSize(cfg.YAML, snippets); reason != "" {
+			o.invalid(reason, message)
+			return o, nil
+		}
 	}
 	o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionTrue, Reason: ReasonRendered,
 		Message: "spec renders to a Synapse configuration"}
@@ -168,7 +193,7 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return o, nil
 	}
 
-	secret := buildProxyConfigSecret(proxy, cfg)
+	secret := buildProxyConfigSecret(proxy, cfg, snippets...)
 	objects := []client.Object{
 		secret,
 		buildProxyServiceAccount(proxy),
@@ -536,8 +561,18 @@ func (r *SynapseProxyReconciler) stickyKeyOwner(ctx context.Context, secret clie
 	return []reconcile.Request{{NamespacedName: key}}
 }
 
+func (r *SynapseProxyReconciler) ruleReader() client.Reader {
+	if r.RuleReader != nil {
+		return r.RuleReader
+	}
+	return r.Client
+}
+
 // SetupWithManager registers the controller.
 func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.RuleReader == nil {
+		r.RuleReader = mgr.GetAPIReader()
+	}
 	err := mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseProxy{}, proxyAPIKeySecretIndex,
 		func(obj client.Object) []string {
 			p := obj.(*synapsev1alpha1.SynapseProxy)
@@ -549,6 +584,24 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseProxy{}, proxySnippetConfigMapIndex,
+		func(obj client.Object) []string {
+			sn := obj.(*synapsev1alpha1.SynapseProxy).Spec.Snippet
+			if sn == nil {
+				return nil
+			}
+			var names []string
+			if sn.AccessByAxon != nil {
+				names = append(names, sn.AccessByAxon.ConfigMapRef.Name)
+			}
+			if sn.FlowByAxon != nil && (sn.AccessByAxon == nil || sn.FlowByAxon.ConfigMapRef.Name != sn.AccessByAxon.ConfigMapRef.Name) {
+				names = append(names, sn.FlowByAxon.ConfigMapRef.Name)
+			}
+			return names
+		})
+	if err != nil {
+		return err
+	}
 	// The Secret an API key comes from is the user's, not the proxy's, so it
 	// is found through the index rather than through ownership.
 	readers := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, secret client.Object) []reconcile.Request {
@@ -556,6 +609,23 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		if err := r.List(ctx, &proxies, client.InNamespace(secret.GetNamespace()),
 			client.MatchingFields{proxyAPIKeySecretIndex: secret.GetName()}); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "list SynapseProxies reading a Secret")
+			return nil
+		}
+		reqs := make([]reconcile.Request, 0, len(proxies.Items))
+		for i := range proxies.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&proxies.Items[i])})
+		}
+		return reqs
+	})
+
+	// The same for the ConfigMaps of spec.snippet. Only their metadata is
+	// watched: a changed ConfigMap has a new resourceVersion, and the files
+	// are read live.
+	snippetReaders := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, cm client.Object) []reconcile.Request {
+		var proxies synapsev1alpha1.SynapseProxyList
+		if err := r.List(ctx, &proxies, client.InNamespace(cm.GetNamespace()),
+			client.MatchingFields{proxySnippetConfigMapIndex: cm.GetName()}); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "list SynapseProxies reading a ConfigMap")
 			return nil
 		}
 		reqs := make([]reconcile.Request, 0, len(proxies.Items))
@@ -578,6 +648,7 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Secret{}).
 		Owns(&corev1.ConfigMap{}).
 		Watches(&corev1.Secret{}, readers).
+		Watches(&corev1.ConfigMap{}, snippetReaders, builder.OnlyMetadata).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.stickyKeyOwner)).
 		Complete(r)
 }

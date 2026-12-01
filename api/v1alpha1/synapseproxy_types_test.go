@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -755,6 +756,62 @@ func TestSynapseProxy_RouteDefaults(t *testing.T) {
 			same := func(a, b *bool) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
 			if !same(g.ForwardedFor, want.ForwardedFor) || !same(g.CircuitBreaker, want.CircuitBreaker) {
 				t.Errorf("stored %+v, want %+v", g, want)
+			}
+		})
+	}
+}
+
+func proxySnippetOf(configMap string, keys ...string) *v1alpha1.SnippetPhase {
+	return &v1alpha1.SnippetPhase{ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap}, Keys: keys}
+}
+
+func TestSynapseProxy_AcceptsSnippet(t *testing.T) {
+	for name, snippet := range map[string]*v1alpha1.ProxySnippet{
+		"both phases": {AccessByAxon: proxySnippetOf("snips", "a.lua"), FlowByAxon: proxySnippetOf("snips", "f.lua")},
+		"access only": {AccessByAxon: proxySnippetOf("snips", manyTags(16)...)},
+		"flow only":   {FlowByAxon: proxySnippetOf("snips", "f.lua")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.Snippet = snippet
+			want := snippet.DeepCopy()
+			mustCreate(t, p)
+			var got v1alpha1.SynapseProxy
+			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Spec.Snippet, want) {
+				t.Errorf("spec.snippet did not round-trip:\n got %+v\nwant %+v", got.Spec.Snippet, want)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_RejectsSnippet(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		snippet *v1alpha1.ProxySnippet
+		want    string
+	}{
+		{"a snippet with no phase", &v1alpha1.ProxySnippet{}, "set accessByAxon, flowByAxon or both"},
+		{"an access phase with no keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips", []string{}...)}, "should have at least 1 items"},
+		{"a flow phase with no ConfigMap name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("", "a.lua")}, "spec.snippet.flowByAxon.configMapRef.name"},
+		{"17 access keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips", manyTags(17)...)}, "spec.snippet.accessByAxon.keys"},
+		{"a duplicate flow key", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "a.lua", "a.lua")}, "Duplicate value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.Snippet = tc.snippet
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted, want it rejected")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error does not mention %q:\n%v", tc.want, err)
+			}
+			if strings.Contains(err.Error(), "evaluating rule") {
+				t.Errorf("rejected by a CEL evaluation error, not by the rule:\n%v", err)
 			}
 		})
 	}
