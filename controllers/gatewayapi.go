@@ -84,6 +84,9 @@ type gatewayStatuses struct {
 	// routeSwitchRefused holds, per route, the route-switch annotations
 	// whose value is not true or false.
 	routeSwitchRefused map[types.NamespacedName][]string
+	// annotationRefused holds, per route, what its annotations ask for that
+	// an HTTPRoute of a SynapseProxy Gateway says another way, or cannot carry.
+	annotationRefused map[types.NamespacedName][]string
 }
 
 const (
@@ -183,6 +186,8 @@ type gwMatch struct {
 	headers gwHeaders
 	// forwardedFor and circuitBreaker are the route's switches.
 	forwardedFor, circuitBreaker *bool
+	// conn is what the route's annotations say of the connection.
+	conn connSettings
 	// what names the match in a message: "rule 0, match 1".
 	what string
 
@@ -205,6 +210,7 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		routes:   map[types.NamespacedName][]gwv1.RouteParentStatus{},
 
 		routeSwitchRefused: map[types.NamespacedName][]string{},
+		annotationRefused:  map[types.NamespacedName][]string{},
 	}
 	bound := boundGatewayClasses(in.classes, in.proxy)
 	for i := range in.classes {
@@ -327,6 +333,12 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		notes := slices.Concat(rules.unsupported, a.partial)
 		if len(rules.routeSwitchRefused) > 0 {
 			out.routeSwitchRefused[key] = rules.routeSwitchRefused
+		}
+		if len(rules.annotationRefused) > 0 {
+			out.annotationRefused[key] = rules.annotationRefused
+		}
+		if len(rules.annotationRefused) > 0 {
+			out.annotationRefused[key] = rules.annotationRefused
 		}
 		for _, n := range a.accepted {
 			p := &parents[n]
@@ -769,6 +781,37 @@ type ruleSet struct {
 	refReason, refMessage string
 	// routeSwitchRefused lists the switch annotations that are not true or false.
 	routeSwitchRefused []string
+	// annotationRefused lists the annotations that ask for what an
+	// HTTPRoute says another way, with what to use instead.
+	annotationRefused []string
+}
+
+// connSettings are the annotations of an HTTPRoute that set how its routes
+// are served, read as an Ingress's are.
+type connSettings struct {
+	http2, forceHTTPS, healthcheck, disableAccessLog             *bool
+	connectTimeout, readTimeout, writeTimeout, idleTimeout, body *uint64
+}
+
+// routeAnnotations reads the annotations of rt that a route of a SynapseProxy
+// Gateway takes, and names the ones it refuses.
+func routeAnnotations(rt *gwv1.HTTPRoute) (conn connSettings, refused []string) {
+	a := parseAnnotations(rt.Annotations)
+	conn = connSettings{
+		http2: a.http2, forceHTTPS: a.forceHTTPS, healthcheck: a.healthcheck, disableAccessLog: a.disableAccessLog,
+		connectTimeout: a.connectTimeout, readTimeout: a.readTimeout, writeTimeout: a.writeTimeout, idleTimeout: a.idleTimeout,
+		body: a.maxBodySize,
+	}
+	if a.passthrough {
+		refused = append(refused, "ssl-passthrough: use a TLSRoute to pass TLS through")
+	}
+	if len(a.serverAliases) > 0 {
+		refused = append(refused, "server-alias: list the hosts in spec.hostnames")
+	}
+	if a.useRegex {
+		refused = append(refused, "use-regex: use a path match of type RegularExpression")
+	}
+	return conn, refused
 }
 
 // rules turns a route's rules into matches on each of its hosts.
@@ -788,6 +831,8 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 	var set ruleSet
 	var forwardedFor, circuitBreaker *bool
 	forwardedFor, circuitBreaker, set.routeSwitchRefused = parseRouteSwitches(rt.Annotations)
+	conn, refused := routeAnnotations(rt)
+	set.annotationRefused = refused
 	position := 0
 	for ri, rule := range rt.Spec.Rules {
 		what := fmt.Sprintf("rule %d", ri)
@@ -851,7 +896,7 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 				set.matches = append(set.matches, gwMatch{
 					host: host, kind: kind, value: value, regex: written, method: method, conditions: conditions,
 					refused: refused, servers: servers, headers: headers, what: where,
-					forwardedFor: forwardedFor, circuitBreaker: circuitBreaker,
+					forwardedFor: forwardedFor, circuitBreaker: circuitBreaker, conn: conn,
 					created: rt.CreationTimestamp, route: types.NamespacedName{Namespace: rt.Namespace, Name: rt.Name}, position: position,
 				})
 			}
@@ -1212,6 +1257,9 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 		rc.respAdd, rc.respRemove = mt.headers.respAdd, mt.headers.respRemove
 		rc.forwardedFor = withDefault(mt.forwardedFor, m.defaultForwardedFor)
 		rc.circuitBreaker = withDefault(mt.circuitBreaker, m.defaultCircuitBreaker)
+		c := mt.conn
+		rc.http2, rc.forceHTTPS, rc.healthcheck, rc.disableAccessLog = c.http2, c.forceHTTPS, c.healthcheck, c.disableAccessLog
+		rc.connectTimeout, rc.readTimeout, rc.writeTimeout, rc.idleTimeout, rc.maxBodySize = c.connectTimeout, c.readTimeout, c.writeTimeout, c.idleTimeout, c.body
 	}
 	for _, host := range sortedKeys(byHost) {
 		ms := byHost[host]
