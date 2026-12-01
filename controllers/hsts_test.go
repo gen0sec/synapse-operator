@@ -281,13 +281,26 @@ func hstsMixed(t *testing.T, ownership bool, objs ...client.Object) (string, *re
 // hstsMixedClaims is hstsMixed with the claims that Gateways make on hosts.
 func hstsMixedClaims(t *testing.T, ownership bool, claims []hostClaim, objs ...client.Object) (string, *record.FakeRecorder) {
 	t.Helper()
+	return hstsMixedDelegating(t, false, ownership, claims, objs...)
+}
+
+// hstsMixedDelegating is hstsMixedClaims with GatewayHSTSDelegation set to
+// delegate.
+func hstsMixedDelegating(t *testing.T, delegate, ownership bool, claims []hostClaim, objs ...client.Object) (string, *record.FakeRecorder) {
+	t.Helper()
+	events := record.NewFakeRecorder(64)
+	return hstsMixedRecording(t, events, delegate, ownership, claims, objs...), events
+}
+
+// hstsMixedRecording is hstsMixedDelegating with the recorder of the caller.
+func hstsMixedRecording(t *testing.T, events record.EventRecorder, delegate, ownership bool, claims []hostClaim, objs ...client.Object) string {
+	t.Helper()
 	gc := &gwv1.GatewayClass{}
 	gc.Name = "synapse"
 	gc.Spec.ControllerName = gwv1.GatewayController(ControllerName)
 	gw := &gwv1.Gateway{}
 	gw.Name, gw.Namespace = "gw", "default"
 	gw.Spec.GatewayClassName = "synapse"
-	events := record.NewFakeRecorder(64)
 	out := filepath.Join(t.TempDir(), "u.yaml")
 	r := &IngressReconciler{
 		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(append([]client.Object{gc, gw}, objs...)...).
@@ -296,6 +309,8 @@ func hstsMixedClaims(t *testing.T, ownership bool, claims []hostClaim, objs ...c
 		ClusterDomain: "cluster.local", GatewayAPI: true, Recorder: events,
 		DefaultHSTS: &DefaultHSTS{MaxAgeSeconds: 300},
 		EventsOn:    routedIngress("proxy", nil, ""),
+
+		GatewayHSTSDelegation: delegate,
 	}
 	if ownership {
 		r.HostOwnership = true
@@ -309,7 +324,7 @@ func hstsMixedClaims(t *testing.T, ownership bool, claims []hostClaim, objs ...c
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b), events
+	return string(b)
 }
 
 func hstsRoute(ns, name, host, path string, kv ...string) *gwv1.HTTPRoute {
@@ -589,5 +604,145 @@ func TestProxyGateway_RouteSwitchRefusalIsAnEvent(t *testing.T) {
 	}
 	if !strings.Contains(upstreamsOf(t, r, proxy), "c.example.com") {
 		t.Errorf("the route is not rendered:\n%s", upstreamsOf(t, r, proxy))
+	}
+}
+
+// onGateway attaches rt to Gateway ns/name instead of the default one.
+func onGateway(rt *gwv1.HTTPRoute, ns, name string) *gwv1.HTTPRoute {
+	gwNS := gwv1.Namespace(ns)
+	rt.Spec.ParentRefs = []gwv1.ParentReference{{Name: gwv1.ObjectName(name), Namespace: &gwNS}}
+	return rt
+}
+
+func hstsGateway(ns, name string) *gwv1.Gateway {
+	gw := &gwv1.Gateway{}
+	gw.Name, gw.Namespace = name, ns
+	gw.Spec.GatewayClassName = "synapse"
+	return gw
+}
+
+func TestRender_HSTSDelegation(t *testing.T) {
+	gw := hstsGateway("default", "gw")
+	claims := []hostClaim{{host: "shop.example.com", ns: "default", created: time.Unix(1, 0), who: gw}}
+	// "app" is not the owner; the route is on the Gateway of the owner's namespace.
+	viaOwnerGateway := func() *gwv1.HTTPRoute {
+		return hstsRoute("app", "shop", "shop.example.com", "/app", "hsts-max-age", "600")
+	}
+	for _, ownership := range []bool{true, false} {
+		var cl []hostClaim
+		var objs []client.Object
+		if ownership {
+			cl = claims
+		} else {
+			// Under None the namespace of the first object programming the host owns it.
+			objs = append(objs, hstsIngress("default", "shop", "shop.example.com"))
+		}
+		t.Run(fmt.Sprintf("off/ownership=%v", ownership), func(t *testing.T) {
+			out, events := hstsMixedDelegating(t, false, ownership, cl, append(slices.Clone(objs), viaOwnerGateway())...)
+			if strings.Contains(hostBlock(t, out, "shop.example.com"), "max_age: 600") {
+				t.Errorf("a route of another namespace set the hsts with delegation off:\n%s", out)
+			}
+			if got := eventsOf(events, "HostSettingConflict"); len(got) != 1 || !strings.Contains(got[0], "namespace default,") {
+				t.Errorf("events = %q, want one HostSettingConflict naming namespace default", got)
+			}
+		})
+		t.Run(fmt.Sprintf("on/ownership=%v", ownership), func(t *testing.T) {
+			out, events := hstsMixedDelegating(t, true, ownership, cl, append(slices.Clone(objs), viaOwnerGateway())...)
+			if !strings.Contains(hostBlock(t, out, "shop.example.com"), "max_age: 600") {
+				t.Errorf("the route on the owner's Gateway did not set the hsts:\n%s", out)
+			}
+			if got := eventsOf(events, "HostSettingConflict"); len(got) != 0 {
+				t.Errorf("events = %q, want none", got)
+			}
+		})
+	}
+}
+
+func TestRender_HSTSDelegationStopsAtTheGateway(t *testing.T) {
+	// Under None, "default" owns the host: its Ingress programs it first.
+	owner := hstsIngress("default", "shop", "shop.example.com", "hsts-max-age", "600")
+	for _, tc := range []struct {
+		name string
+		objs []client.Object
+	}{
+		{"a route on another Gateway", []client.Object{
+			owner, hstsGateway("other", "gw2"),
+			onGateway(hstsRoute("app", "intruder", "shop.example.com", "/x", "hsts", "off"), "other", "gw2"),
+		}},
+		{"a host the Gateway's namespace does not own", []client.Object{
+			hstsIngress("aaa", "shop", "shop.example.com", "hsts-max-age", "600"),
+			hstsRoute("app", "intruder", "shop.example.com", "/x", "hsts", "off"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, events := hstsMixedDelegating(t, true, false, nil, tc.objs...)
+			block := hostBlock(t, out, "shop.example.com")
+			if !strings.Contains(block, "max_age: 600") || strings.Contains(block, `hsts: "off"`) {
+				t.Errorf("want the owner's policy only:\n%s", out)
+			}
+			if got := eventsOf(events, "HostSettingConflict"); len(got) != 1 {
+				t.Errorf("events = %q, want one HostSettingConflict", got)
+			}
+		})
+	}
+}
+
+func TestRender_HSTSDelegationOwnerReplacesADelegatedRoute(t *testing.T) {
+	gw := hstsGateway("default", "gw")
+	claims := []hostClaim{{host: "shop.example.com", ns: "default", created: time.Unix(1, 0), who: gw}}
+	// "aaa" renders before "default": its delegated claim comes first.
+	events := &objEvents{}
+	out := hstsMixedRecording(t, events, true, true, claims,
+		hstsRoute("aaa", "delegated", "shop.example.com", "/d", "hsts", "off"),
+		hstsRoute("default", "owner", "shop.example.com", "/o", "hsts-max-age", "600"))
+	block := hostBlock(t, out, "shop.example.com")
+	if !strings.Contains(block, "max_age: 600") || strings.Contains(block, `hsts: "off"`) {
+		t.Errorf("want the owner's policy:\n%s", out)
+	}
+	got := events.reason("HostSettingConflict")
+	if len(got) != 1 || !strings.HasPrefix(got[0], "aaa/delegated ") {
+		t.Errorf("events = %q, want one HostSettingConflict on aaa/delegated", got)
+	}
+}
+
+func TestRender_HSTSDelegationFirstDelegatedStands(t *testing.T) {
+	gw := hstsGateway("default", "gw")
+	claims := []hostClaim{{host: "shop.example.com", ns: "default", created: time.Unix(1, 0), who: gw}}
+	out, _ := hstsMixedDelegating(t, true, true, claims,
+		hstsRoute("aaa", "first", "shop.example.com", "/a", "hsts-max-age", "600"),
+		hstsRoute("app", "second", "shop.example.com", "/b", "hsts-max-age", "900"))
+	if block := hostBlock(t, out, "shop.example.com"); !strings.Contains(block, "max_age: 600") || strings.Contains(block, "900") {
+		t.Errorf("want the first delegated policy:\n%s", out)
+	}
+}
+
+// The older path reads no listener, so allowedRoutes does not limit it.
+func TestRender_HSTSDelegationIgnoresAllowedRoutes(t *testing.T) {
+	gw := hstsGateway("default", "gw3")
+	l := httpListener("l", 80, "shop.example.com")
+	l.AllowedRoutes = &gwv1.AllowedRoutes{Namespaces: &gwv1.RouteNamespaces{From: ptr(gwv1.NamespacesFromSame)}}
+	gw.Spec.Listeners = []gwv1.Listener{l}
+	claims := []hostClaim{{host: "shop.example.com", ns: "default", created: time.Unix(1, 0), who: gw}}
+	out, _ := hstsMixedDelegating(t, true, true, claims, gw,
+		onGateway(hstsRoute("app", "shop", "shop.example.com", "/", "hsts-max-age", "600"), "default", "gw3"))
+	if !strings.Contains(hostBlock(t, out, "shop.example.com"), "max_age: 600") {
+		t.Errorf("the route of another namespace did not set the hsts:\n%s", out)
+	}
+}
+
+// Only the first Gateway a route is bound to counts for delegation.
+func TestRender_HSTSDelegationCountsTheFirstGatewayOnly(t *testing.T) {
+	rt := hstsRoute("app", "shop", "shop.example.com", "/x", "hsts", "off")
+	other, def := gwv1.Namespace("other"), gwv1.Namespace("default")
+	rt.Spec.ParentRefs = []gwv1.ParentReference{{Name: "gw2", Namespace: &other}, {Name: "gw", Namespace: &def}}
+	out, events := hstsMixedDelegating(t, true, false, nil,
+		hstsIngress("default", "shop", "shop.example.com", "hsts-max-age", "600"),
+		hstsGateway("other", "gw2"), rt)
+	block := hostBlock(t, out, "shop.example.com")
+	if !strings.Contains(block, "max_age: 600") || strings.Contains(block, `hsts: "off"`) {
+		t.Errorf("want the owner's policy only:\n%s", out)
+	}
+	if got := eventsOf(events, "HostSettingConflict"); len(got) != 1 {
+		t.Errorf("events = %q, want one HostSettingConflict", got)
 	}
 }
