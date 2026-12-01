@@ -81,15 +81,19 @@ func proxyConfigSecretName(p *synapsev1alpha1.SynapseProxy, hash string) string 
 	return p.Name + "-config-" + hash[:min(len(hash), 10)]
 }
 
-func buildProxyConfigSecret(p *synapsev1alpha1.SynapseProxy, cfg ProxyConfigOutput) *corev1.Secret {
+func buildProxyConfigSecret(p *synapsev1alpha1.SynapseProxy, cfg ProxyConfigOutput, files ...agentRuleFile) *corev1.Secret {
 	meta := proxyObjectMeta(p, proxyConfigSecretName(p, cfg.Hash))
 	meta.Labels[proxyPartLabel] = proxyPartConfig
+	data := map[string][]byte{proxyConfigKey: cfg.YAML}
+	for _, f := range files {
+		data[f.Name] = f.Data
+	}
 	return &corev1.Secret{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: meta,
 		Immutable:  kptr.To(true),
 		Type:       corev1.SecretTypeOpaque,
-		Data:       map[string][]byte{proxyConfigKey: cfg.YAML},
+		Data:       data,
 	}
 }
 

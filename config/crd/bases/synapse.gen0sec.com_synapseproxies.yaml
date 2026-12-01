@@ -1367,6 +1367,86 @@ spec:
                 - message: externalTrafficPolicy needs type NodePort or LoadBalancer
                   rule: '!has(self.externalTrafficPolicy) || (has(self.type) && self.type
                     != ''ClusterIP'')'
+              snippet:
+                description: |-
+                  Snippet runs Lua snippets from a ConfigMap in the access phase, the
+                  flow phase or both. A snippet Synapse cannot load is logged, and
+                  Synapse runs without snippets. Set snippet.required in spec.config to
+                  make that a failed start instead. A snippet is code that runs in a
+                  proxy that handles all its traffic and its secrets: only users who may
+                  change the proxy itself should be able to edit the ConfigMap.
+                properties:
+                  accessByAxon:
+                    description: |-
+                      AccessByAxon is the snippets that run on every request, before it is
+                      routed.
+                    properties:
+                      configMapRef:
+                        description: |-
+                          ConfigMapRef names the ConfigMap, in the namespace of the resource,
+                          that holds the snippets.
+                        properties:
+                          name:
+                            description: Name is the name of the object.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      keys:
+                        description: |-
+                          Keys lists the keys to load, in run order. A key the ConfigMap lacks is
+                          an error. Synapse loads at most 16 files per phase, and the operator
+                          takes at most 256 KiB of each.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                    required:
+                    - configMapRef
+                    - keys
+                    type: object
+                  flowByAxon:
+                    description: FlowByAxon is the snippets that run on every flow
+                      event.
+                    properties:
+                      configMapRef:
+                        description: |-
+                          ConfigMapRef names the ConfigMap, in the namespace of the resource,
+                          that holds the snippets.
+                        properties:
+                          name:
+                            description: Name is the name of the object.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      keys:
+                        description: |-
+                          Keys lists the keys to load, in run order. A key the ConfigMap lacks is
+                          an error. Synapse loads at most 16 files per phase, and the operator
+                          takes at most 256 KiB of each.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                    required:
+                    - configMapRef
+                    - keys
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: set accessByAxon, flowByAxon or both
+                  rule: has(self.accessByAxon) || has(self.flowByAxon)
               tags:
                 description: |-
                   Tags limit the rules Synapse loads to those with a matching tag. Each

@@ -62,6 +62,10 @@ type ProxyConfigInput struct {
 	// APIKey is the value spec.platform.apiKeySecretRef resolves to. It is
 	// used only when that reference is set.
 	APIKey string
+	// AccessSnippetFiles and FlowSnippetFiles are the names of the snippet
+	// files of spec.snippet, in run order, that the controller copied into
+	// the config Secret. A phase that is set needs at least one.
+	AccessSnippetFiles, FlowSnippetFiles []string
 }
 
 // ProxyConfigOutput is a rendered config.yaml. It can carry the platform API
@@ -134,6 +138,7 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	}
 
 	errs := checkOwnedConfigKeys(raw, specPath.Child("config"))
+	errs = append(errs, checkProxySnippetKeys(in, raw, specPath)...)
 	for i, entry := range spec.TrustedProxies {
 		if !isAddressOrPrefix(entry) {
 			errs = append(errs, field.Invalid(specPath.Child("trustedProxies").Index(i), entry, "must be an IP address or a CIDR"))
@@ -241,6 +246,15 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	if len(spec.ExcludeTags) > 0 {
 		setConfig(cfg, "exclude_tags", slices.Clone(spec.ExcludeTags))
 	}
+	if sn := spec.Snippet; sn != nil {
+		setConfig(cfg, "snippet.enabled", true)
+		if sn.AccessByAxon != nil {
+			setConfig(cfg, "snippet.access_by_axon.files", snippetPaths(in.AccessSnippetFiles))
+		}
+		if sn.FlowByAxon != nil {
+			setConfig(cfg, "snippet.flow_by_axon.files", snippetPaths(in.FlowSnippetFiles))
+		}
+	}
 	if spec.Logging != nil && spec.Logging.Level != "" {
 		setConfig(cfg, "logging.level", spec.Logging.Level)
 	}
@@ -310,6 +324,47 @@ func decodeConfigObject(data []byte) (map[string]any, error) {
 		return nil, fmt.Errorf("must be an object")
 	}
 	return obj, nil
+}
+
+// checkProxySnippetKeys is the conditional ownership of spec.snippet: only
+// while it is set, and only for the phases it sets. The rest of
+// spec.config.snippet, such as required and the other phase, is the user's.
+func checkProxySnippetKeys(in ProxyConfigInput, raw map[string]any, specPath *field.Path) field.ErrorList {
+	sn := in.Proxy.Spec.Snippet
+	if sn == nil {
+		return nil
+	}
+	const hint = "use spec.snippet, or remove it"
+	keys := []ownedConfigKey{{"snippet.enabled", hint}}
+	var errs field.ErrorList
+	for _, phase := range []struct {
+		set   bool
+		name  string
+		raw   string
+		files []string
+	}{
+		{sn.AccessByAxon != nil, "accessByAxon", "access_by_axon", in.AccessSnippetFiles},
+		{sn.FlowByAxon != nil, "flowByAxon", "flow_by_axon", in.FlowSnippetFiles},
+	} {
+		if !phase.set {
+			continue
+		}
+		for _, k := range []string{"file", "files", "block"} {
+			keys = append(keys, ownedConfigKey{"snippet." + phase.raw + "." + k, hint})
+		}
+		if len(phase.files) == 0 {
+			errs = append(errs, field.Invalid(specPath.Child("snippet", phase.name), "<keys>", "no snippet files were resolved"))
+		}
+	}
+	return append(checkOwnedConfigKeysIn(keys, raw, specPath.Child("config")), errs...)
+}
+
+func snippetPaths(names []string) []string {
+	paths := make([]string, len(names))
+	for i, name := range names {
+		paths[i] = proxyConfigDir + "/" + name
+	}
+	return paths
 }
 
 // checkOwnedConfigKeys reports every owned key raw sets, and every place raw

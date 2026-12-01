@@ -154,6 +154,16 @@ type SynapseProxySpec struct {
 	// +optional
 	Server *ProxyServerSpec `json:"server,omitempty"`
 
+	// Snippet runs Lua snippets from a ConfigMap in the access phase, the
+	// flow phase or both. A snippet Synapse cannot load is logged, and
+	// Synapse runs without snippets. Set snippet.required in spec.config to
+	// make that a failed start instead. A snippet is code that runs in a
+	// proxy that handles all its traffic and its secrets: only users who may
+	// change the proxy itself should be able to edit the ConfigMap.
+	//
+	// +optional
+	Snippet *ProxySnippet `json:"snippet,omitempty"`
+
 	// Logging configures the proxy's own logs.
 	//
 	// +optional

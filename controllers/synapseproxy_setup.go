@@ -56,8 +56,9 @@ func SetupProxyControllers(ctx context.Context, mgr ctrl.Manager, clusterDomain,
 		return fmt.Errorf("route controller: %w", err)
 	}
 	proxies := &SynapseProxyReconciler{
-		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("synapse-proxy"),
+		Client:     mgr.GetClient(),
+		Recorder:   mgr.GetEventRecorderFor("synapse-proxy"),
+		RuleReader: mgr.GetAPIReader(),
 	}
 	if err := proxies.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("proxy controller: %w", err)

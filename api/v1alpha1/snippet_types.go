@@ -30,3 +30,23 @@ type AgentSnippet struct {
 	// FlowByAxon is the snippets that run on every flow event.
 	FlowByAxon SnippetPhase `json:"flowByAxon"`
 }
+
+// ProxySnippet configures the Lua snippets of a proxy. A proxy runs both
+// phases. With it set the operator writes snippet.enabled and, for each phase
+// that is set, snippet.<phase>.files, and refuses those keys, and the phase's
+// file and block, in spec.config. The other keys under spec.config.snippet
+// pass through. Synapse refuses raw `filters` under access_by_axon.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.accessByAxon) || has(self.flowByAxon)",message="set accessByAxon, flowByAxon or both"
+type ProxySnippet struct {
+	// AccessByAxon is the snippets that run on every request, before it is
+	// routed.
+	//
+	// +optional
+	AccessByAxon *SnippetPhase `json:"accessByAxon,omitempty"`
+
+	// FlowByAxon is the snippets that run on every flow event.
+	//
+	// +optional
+	FlowByAxon *SnippetPhase `json:"flowByAxon,omitempty"`
+}
