@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -313,5 +314,46 @@ func TestProxyGateway_AnnotationsOutputIsPinned(t *testing.T) {
 	}
 	if string(want) != rendered {
 		t.Errorf("rendered routes differ from %s (run with -update-golden after checking the change):\n%s", path, rendered)
+	}
+}
+
+// Two HTTPRoutes that claim the same match: the older is served, and the
+// annotations of the newer, which is not, do not reach it.
+func TestProxyGateway_ConnectionAnnotationsOfALosingRouteAreNotWritten(t *testing.T) {
+	for _, expr := range []bool{false, true} {
+		name := "plain"
+		if expr {
+			name = "expression"
+		}
+		t.Run(name, func(t *testing.T) {
+			older := annotatedRoute("older", "a.example.com", expr)
+			newer := annotatedRoute("newer", "a.example.com", expr, synKey+"force-https", "true", synKey+"read-timeout", "9")
+			newer.CreationTimestamp = metav1.NewTime(older.CreationTimestamp.Add(time.Hour))
+			// Listed newest first: the order they are given in does not decide.
+			doc, _ := translated(t, newer, older)
+			r := onlyRoute(t, doc, "a.example.com")
+			if r.ForceHTTPS != nil || r.Timeouts.Read != nil {
+				t.Errorf("route is %+v, want the losing route's annotations unwritten", r)
+			}
+		})
+	}
+}
+
+// A rule with a native timeout is not served, so a timeout annotation has
+// nothing to be written to, or to shadow.
+func TestProxyGateway_TimeoutAnnotationNeverMeetsANativeTimeout(t *testing.T) {
+	for _, expr := range []bool{false, true} {
+		name := "plain"
+		if expr {
+			name = "expression"
+		}
+		t.Run(name, func(t *testing.T) {
+			rt := annotatedRoute("r", "a.example.com", expr, synKey+"read-timeout", "9")
+			rt.Spec.Rules[0].Timeouts = &gwv1.HTTPRouteTimeouts{Request: ptr(gwv1.Duration("5s"))}
+			doc, _ := translated(t, rt)
+			for key, r := range doc.Hosts["a.example.com"].Paths {
+				t.Errorf("route %q is served: %+v, want the rule refused", key, r)
+			}
+		})
 	}
 }
