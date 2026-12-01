@@ -178,6 +178,13 @@ type SynapseProxySpec struct {
 	// +optional
 	HSTS *HSTSSpec `json:"hsts,omitempty"`
 
+	// RouteDefaults are the route switches of every route the proxy serves
+	// that does not say otherwise. The synapse.gen0sec.com/forwarded-for and
+	// circuit-breaker annotations of an Ingress or HTTPRoute replace them.
+	//
+	// +optional
+	RouteDefaults *RouteDefaultsSpec `json:"routeDefaults,omitempty"`
+
 	// HostOwnership decides who owns a host name among the namespaces whose
 	// Ingresses this proxy serves. With Namespace, a host goes to the
 	// namespace whose Ingress named it first, and another namespace's use of
@@ -364,6 +371,24 @@ type UpstreamTLSSpec struct {
 	//
 	// +optional
 	CASecretRef *CASecretReference `json:"caSecretRef,omitempty"`
+}
+
+// RouteDefaultsSpec is the proxy-wide setting of the route switches. An unset
+// field leaves Synapse's own default, which is on.
+type RouteDefaultsSpec struct {
+	// ForwardedFor false makes the proxy leave the X-Forwarded-For a client
+	// sends as it is, instead of adding the client's address to it. The
+	// origin then sees what the client chose to send. Synapse's WAF and
+	// access log still read the header. It takes Synapse 0.8.10 or newer.
+	//
+	// +optional
+	ForwardedFor *bool `json:"forwardedFor,omitempty"`
+
+	// CircuitBreaker false turns the circuit breaker off. It takes Synapse
+	// 0.8.10 or newer.
+	//
+	// +optional
+	CircuitBreaker *bool `json:"circuitBreaker,omitempty"`
 }
 
 // HSTSSpec is the proxy-wide Strict-Transport-Security policy.

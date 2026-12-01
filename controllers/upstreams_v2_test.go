@@ -65,6 +65,8 @@ type v2Route struct {
 		Type string `json:"type"`
 	} `json:"health_check"`
 	DisableAccessLog *bool   `json:"disable_access_log"`
+	ForwardedFor     *bool   `json:"forwarded_for"`
+	CircuitBreaker   *bool   `json:"circuit_breaker"`
 	MaxBodySize      *uint64 `json:"max_body_size"`
 	Redirect         *struct {
 		Status   int    `json:"status"`

@@ -130,6 +130,9 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if h := proxy.Spec.HSTS; h != nil {
 		render.DefaultHSTS = &DefaultHSTS{MaxAgeSeconds: h.MaxAgeSeconds, IncludeSubdomains: h.IncludeSubdomains, Preload: h.Preload}
 	}
+	if d := proxy.Spec.RouteDefaults; d != nil {
+		render.DefaultForwardedFor, render.DefaultCircuitBreaker = d.ForwardedFor, d.CircuitBreaker
+	}
 	var (
 		gatewayIn     gatewayInputs
 		gatewayStatus gatewayStatuses
@@ -140,8 +143,14 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			return ctrl.Result{}, err
 		}
 		render.ExtraClaims = gatewayIn.claims
-		render.RenderExtra = func(_ context.Context, m *renderModel) error {
+		render.RenderExtra = func(ctx context.Context, m *renderModel) error {
 			gatewayStatus = translateGateways(gatewayIn, m)
+			for i := range gatewayIn.routes {
+				rt := &gatewayIn.routes[i]
+				if refused := gatewayStatus.routeSwitchRefused[client.ObjectKeyFromObject(rt)]; len(refused) > 0 {
+					render.reportRouteSwitches(ctx, rt, annSettings{routeSwitchRefused: refused})
+				}
+			}
 			// Rendered from a lookup that failed, the routes would lack a
 			// backend that is there: nothing is written, and it is retried.
 			return lookups()

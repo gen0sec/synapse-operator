@@ -91,8 +91,12 @@ type routeCfg struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
-	reqHeaders       []string
-	respHeaders      []string
+	// forwardedFor and circuitBreaker are the route's switches. Synapse's
+	// default is on; only false is written.
+	forwardedFor   *bool
+	circuitBreaker *bool
+	reqHeaders     []string
+	respHeaders    []string
 	// Headers the route adds a value to, as "Name: value" lines, and
 	// names of headers it removes.
 	reqAdd, respAdd       []string
@@ -125,8 +129,14 @@ type annSettings struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
-	reqHeaders       []string
-	respHeaders      []string
+	// forwardedFor and circuitBreaker are what forwarded-for and
+	// circuit-breaker say. routeSwitchRefused lists each value that is
+	// neither true nor false, as `key: "value"`.
+	forwardedFor       *bool
+	circuitBreaker     *bool
+	routeSwitchRefused []string
+	reqHeaders         []string
+	respHeaders        []string
 	// serverAliases are extra hostnames the route should also answer on,
 	// programmed under each alias with the same backend + settings (first-
 	// writer-wins on alias collisions, same as primary-host conflicts).
@@ -210,7 +220,10 @@ type renderModel struct {
 	// passthroughHosts maps SNI → upstream "addr:port". FIRST-WRITER-WINS
 	// against both terminate hosts in `hosts` and other passthrough entries.
 	passthroughHosts map[string]string
-	sticky           bool
+	// defaultForwardedFor and defaultCircuitBreaker are the proxy-wide
+	// switches, for a route that does not say its own. nil ⇒ none.
+	defaultForwardedFor, defaultCircuitBreaker *bool
+	sticky                                     bool
 	// stickySecretFile is where the proxy mounts the signing key for sticky
 	// sessions. Empty, there is none and sticky sessions are not written.
 	stickySecretFile string
@@ -532,6 +545,8 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
+		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -876,6 +891,8 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
+		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -907,10 +924,12 @@ func (m *renderModel) addExprRoute(host, label, expr string, servers []backend, 
 		return false
 	}
 	m.hosts[host][label] = &routeCfg{
-		servers:     servers,
-		reqHeaders:  slices.Clone(extraReq),
-		respHeaders: slices.Clone(extraResp),
-		matchExpr:   expr,
+		servers:        servers,
+		reqHeaders:     slices.Clone(extraReq),
+		respHeaders:    slices.Clone(extraResp),
+		matchExpr:      expr,
+		forwardedFor:   m.defaultForwardedFor,
+		circuitBreaker: m.defaultCircuitBreaker,
 	}
 	return true
 }
@@ -1188,6 +1207,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	if v, ok := get("disable-access-log"); ok {
 		s.disableAccessLog = parseBool(v)
 	}
+	s.forwardedFor, s.circuitBreaker, s.routeSwitchRefused = parseRouteSwitches(ann)
 	if v, ok := get("connect-timeout"); ok {
 		s.connectTimeout = parseUint(v)
 	}
@@ -1466,6 +1486,14 @@ func writeRouteV2(b *strings.Builder, rc *routeCfg) {
 	if rc.maxBodySize != nil {
 		fmt.Fprintf(b, "        max_body_size: %d\n", *rc.maxBodySize)
 	}
+	// Only false is written: the keys are unknown to a Synapse older than
+	// 0.8.10, and true is what it does without them.
+	if rc.forwardedFor != nil && !*rc.forwardedFor {
+		b.WriteString("        forwarded_for: false\n")
+	}
+	if rc.circuitBreaker != nil && !*rc.circuitBreaker {
+		b.WriteString("        circuit_breaker: false\n")
+	}
 	if rc.redirectStatus != nil && rc.redirectLocation != "" {
 		fmt.Fprintf(b, "        redirect:\n          status: %d\n          location: %q\n",
 			*rc.redirectStatus, rc.redirectLocation)
@@ -1557,4 +1585,30 @@ func defaultSNI(ns, svc, clusterDomain string) string {
 		return name
 	}
 	return ""
+}
+
+// withDefault is what a route says of a switch, or else what the proxy says.
+func withDefault(own, proxy *bool) *bool {
+	if own != nil {
+		return own
+	}
+	return proxy
+}
+
+// parseRouteSwitches reads the forwarded-for and circuit-breaker annotations.
+// A value that is not true or false is left unset and returned in refused.
+func parseRouteSwitches(ann map[string]string) (forwardedFor, circuitBreaker *bool, refused []string) {
+	for _, sw := range []struct {
+		key string
+		dst **bool
+	}{{"forwarded-for", &forwardedFor}, {"circuit-breaker", &circuitBreaker}} {
+		if v, ok := ann[annPrefix+sw.key]; ok {
+			if b := parseBool(v); b != nil {
+				*sw.dst = b
+			} else {
+				refused = append(refused, fmt.Sprintf("%s%s: %q", annPrefix, sw.key, v))
+			}
+		}
+	}
+	return forwardedFor, circuitBreaker, refused
 }
