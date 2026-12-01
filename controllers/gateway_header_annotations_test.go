@@ -234,8 +234,10 @@ func TestProxyGateway_HeaderRedirectAndTLSAnnotationsDoNotLeak(t *testing.T) {
 	}
 }
 
-// The annotations that come with the next change are still not read.
-func TestProxyGateway_NotYetReadAnnotationsChangeNothing(t *testing.T) {
+// The translation alone carries out none of the annotations that need the
+// cluster or the rest of the render (the CA Secret, a host's HSTS owner, the
+// sticky switch): the caller settles them.
+func TestProxyGateway_TranslationLeavesStatefulAnnotationsToTheCaller(t *testing.T) {
 	plain, _ := translated(t, annotatedRoute("r", "a.example.com", false))
 	for _, kv := range [][]string{
 		{synKey + "upstream-tls-ca", "ca-secret"},

@@ -155,6 +155,7 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				}
 				render.reportGatewayEvents(ctx, rt, gatewayStatus.annotationEvents[client.ObjectKeyFromObject(rt)])
 			}
+			render.settleProgrammed(ctx, m, gatewayIn.routes, gatewayStatus)
 			// Rendered from a lookup that failed, the routes would lack a
 			// backend that is there: nothing is written, and it is retried.
 			return lookups()

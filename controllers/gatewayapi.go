@@ -90,6 +90,37 @@ type gatewayStatuses struct {
 	// annotationEvents holds, per route, what its header, redirect and
 	// upstream TLS annotations ask for that is not carried out.
 	annotationEvents map[types.NamespacedName][]gwEvent
+	// programmed holds, per attached route, what the caller settles after
+	// the translation: what needs the cluster (a CA Secret) or the rest of the
+	// render (a host's HSTS).
+	programmed map[types.NamespacedName]*gwProgrammed
+}
+
+// gwProgrammed is what an attached HTTPRoute got programmed.
+type gwProgrammed struct {
+	// ann is what its annotations say, read as an Ingress's are.
+	ann annSettings
+	// routes are the routes written for it, each on the host it is under.
+	routes []gwProgrammedRoute
+	// claimNS is, per host, the namespace of the Gateway it attached with.
+	claimNS map[string]string
+}
+
+type gwProgrammedRoute struct {
+	host string
+	rc   *routeCfg
+}
+
+// hosts are the hosts a route was written on, in order.
+func (p *gwProgrammed) hosts() []string {
+	var out []string
+	for _, r := range p.routes {
+		if !slices.Contains(out, r.host) {
+			out = append(out, r.host)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // gwEvent is a Warning to raise on an HTTPRoute.
@@ -224,6 +255,7 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		routeSwitchRefused: map[types.NamespacedName][]string{},
 		annotationRefused:  map[types.NamespacedName][]string{},
 		annotationEvents:   map[types.NamespacedName][]gwEvent{},
+		programmed:         map[types.NamespacedName]*gwProgrammed{},
 	}
 	bound := boundGatewayClasses(in.classes, in.proxy)
 	for i := range in.classes {
@@ -281,6 +313,9 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		conflicts [][]string
 		partial   []string
 		rules     ruleSet
+		// claimNS is, per host, the namespace of the first Gateway the
+		// route attached to it through.
+		claimNS map[string]string
 	}
 	var all []attached
 	foreign := map[string]bool{}
@@ -293,6 +328,7 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		var accepted []int
 		var partial []string
 		var conflicts [][]string
+		claimNS := map[string]string{}
 		for _, ref := range rt.Spec.ParentRefs {
 			gwKey, ok := parentGateway(rt, ref)
 			if !ok || gateways[gwKey] == nil {
@@ -312,6 +348,9 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 			conflicts = append(conflicts, attach.conflicts)
 			for host := range attach.hosts {
 				hosts[host] = true
+				if _, ok := claimNS[host]; !ok {
+					claimNS[host] = gwKey.Namespace
+				}
 				if rt.Namespace != gwKey.Namespace {
 					foreign[hostKey(host)] = true
 				}
@@ -335,9 +374,9 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 
 		rules := in.rules(rt, sortedKeys(hosts))
 		matches = append(matches, rules.matches...)
-		all = append(all, attached{rt: rt, parents: parents, accepted: accepted, hosts: len(hosts), conflicts: conflicts, partial: partial, rules: rules})
+		all = append(all, attached{rt: rt, parents: parents, accepted: accepted, hosts: len(hosts), conflicts: conflicts, partial: partial, rules: rules, claimNS: claimNS})
 	}
-	served := emitGatewayMatches(m, matches)
+	served, written := emitGatewayMatches(m, matches)
 	m.foreignWild = foreign
 
 	for _, a := range all {
@@ -353,6 +392,7 @@ func translateGateways(in gatewayInputs, m *renderModel) gatewayStatuses {
 		if len(rules.events) > 0 {
 			out.annotationEvents[key] = rules.events
 		}
+		out.programmed[key] = &gwProgrammed{ann: rules.ann, routes: written[key], claimNS: a.claimNS}
 		for _, n := range a.accepted {
 			p := &parents[n]
 			switch {
@@ -800,6 +840,8 @@ type ruleSet struct {
 	// events are Warnings for the route: shadowed headers, refused redirect
 	// codes and upstream TLS values, and server names that are no use.
 	events []gwEvent
+	// ann is the route's annotations, as an Ingress's are read.
+	ann annSettings
 }
 
 // connSettings are the annotations of an HTTPRoute that set how its routes
@@ -861,8 +903,7 @@ func headerLineName(line string) string {
 }
 
 // routeAnnotationEvents are the warnings for the values of a route's redirect
-// and upstream TLS annotations that Synapse does not take. The CA annotations
-// are not read here yet.
+// and upstream TLS annotations that Synapse does not take.
 func routeAnnotationEvents(a annSettings) []gwEvent {
 	var out []gwEvent
 	if a.redirectCodeRefused != "" {
@@ -870,9 +911,6 @@ func routeAnnotationEvents(a annSettings) []gwEvent {
 			"redirect code %q is not one of 301, 302, 303, 307, 308; the redirect uses its default", a.redirectCodeRefused)})
 	}
 	for _, refused := range a.upstreamTLS.refused {
-		if strings.Contains(refused, "upstream-tls-ca") || strings.Contains(refused, "proxy-ssl-secret") {
-			continue
-		}
 		out = append(out, gwEvent{"InvalidUpstreamTLS", fmt.Sprintf(
 			"annotation %s cannot be used; the route keeps the default", refused)})
 	}
@@ -924,6 +962,7 @@ func (in gatewayInputs) rules(rt *gwv1.HTTPRoute, hosts []string) ruleSet {
 	conn, refused := routeAnnotations(rt)
 	set.annotationRefused = refused
 	ann := parseAnnotations(rt.Annotations)
+	set.ann = ann
 	set.events = routeAnnotationEvents(ann)
 	position := 0
 	for ri, rule := range rt.Spec.Rules {
@@ -1356,8 +1395,9 @@ func (a gwMatch) expression() string {
 // well, excludes it.
 //
 // It returns how many of each route's matches are served.
-func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedName]int {
+func emitGatewayMatches(m *renderModel, matches []gwMatch) (map[types.NamespacedName]int, map[types.NamespacedName][]gwProgrammedRoute) {
 	served := map[types.NamespacedName]int{}
+	written := map[types.NamespacedName][]gwProgrammedRoute{}
 	byHost := map[string][]gwMatch{}
 	for _, mt := range matches {
 		byHost[mt.host] = append(byHost[mt.host], mt)
@@ -1383,8 +1423,10 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 				// Its headers are its own: a route of a v2 file has the
 				// ones it lists, each way, and no other route's.
 				if m.addRoute(host, mt.value, mt.servers, annSettings{}, mt.headers.reqSet, mt.headers.respSet) {
-					changes(m.hosts[host][plainPathKey(mt.value)], mt)
+					rc := m.hosts[host][plainPathKey(mt.value)]
+					changes(rc, mt)
 					served[mt.route]++
+					written[mt.route] = append(written[mt.route], gwProgrammedRoute{host, rc})
 				}
 			}
 			continue
@@ -1415,10 +1457,12 @@ func emitGatewayMatches(m *renderModel, matches []gwMatch) map[types.NamespacedN
 			// would come before `gateway:9`.
 			label := fmt.Sprintf("gateway:%05d", i)
 			if m.addExprRoute(host, label, expr, mt.servers, mt.headers.reqSet, mt.headers.respSet) {
-				changes(m.hosts[host][label], mt)
+				rc := m.hosts[host][label]
+				changes(rc, mt)
 				served[mt.route]++
+				written[mt.route] = append(written[mt.route], gwProgrammedRoute{host, rc})
 			}
 		}
 	}
-	return served
+	return served, written
 }
