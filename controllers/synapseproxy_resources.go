@@ -175,18 +175,11 @@ func buildProxyDeployment(p *synapsev1alpha1.SynapseProxy, configSecret string) 
 	}
 
 	container := corev1.Container{
-		Name:  "synapse",
-		Image: spec.Image,
-		Args:  []string{"--config", path.Join(proxyConfigDir, proxyConfigKey)},
-		Ports: ports,
-		// Synapse reads un-prefixed environment variables as overrides of
-		// the config file, so nothing else belongs here.
-		Env: []corev1.EnvVar{
-			{Name: "SYNAPSE_LOG_FORMAT", Value: "json"},
-			{Name: "SYNAPSE_NODE_IP", ValueFrom: &corev1.EnvVarSource{
-				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.hostIP"},
-			}},
-		},
+		Name:      "synapse",
+		Image:     spec.Image,
+		Args:      []string{"--config", path.Join(proxyConfigDir, proxyConfigKey)},
+		Ports:     ports,
+		Env:       synapseEnv(),
 		Resources: spec.Resources,
 		SecurityContext: &corev1.SecurityContext{
 			Privileged: kptr.To(true),
@@ -295,4 +288,16 @@ func proxyDNSPolicy(spec *synapsev1alpha1.SynapseProxySpec) corev1.DNSPolicy {
 		return corev1.DNSClusterFirstWithHostNet
 	}
 	return ""
+}
+
+// synapseEnv is the environment of every container that runs Synapse. Synapse
+// reads un-prefixed environment variables as overrides of the config file, so
+// nothing else belongs here.
+func synapseEnv() []corev1.EnvVar {
+	return []corev1.EnvVar{
+		{Name: "SYNAPSE_LOG_FORMAT", Value: "json"},
+		{Name: "SYNAPSE_NODE_IP", ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.hostIP"},
+		}},
+	}
 }
