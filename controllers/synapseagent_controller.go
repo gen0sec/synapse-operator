@@ -2,6 +2,9 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"path"
 	"slices"
@@ -295,27 +298,59 @@ func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapse
 
 // agentCheckInput is what checks the agent's candidate config. The check pod
 // sees the whole candidate config, in a Secret of its own at the config path,
-// and the user's ConfigMap, Secret and projected volumes, read-only. It gets
-// no hostPath, no host namespaces and no privilege: what the agent mounts from
-// its node, the check has no use for.
+// and the user's ConfigMap and Secret volumes and the configMap, secret and
+// downwardAPI sources of their projected volumes, read-only. It runs as root,
+// like the agent that reads the same files, but with no capabilities, no
+// hostPath, no host namespaces and no privilege. A projection of a service
+// account token, a trust bundle or a pod certificate is left out: the pod
+// runs under another identity than the agent's.
+//
+// A user volume that is mounted and that the check cannot have is named in
+// Unmirrored. The volumes and mounts that are mirrored are part of the key,
+// because they decide what Synapse reads.
 func agentCheckInput(a *synapsev1alpha1.SynapseAgent, restartHash, apiKey string, policy synapsev1alpha1.ConfigCheckPolicy, data map[string][]byte) checkInput {
 	var volumes []corev1.Volume
-	taken := map[string]bool{}
+	whole := map[string]bool{}   // mirrored as the user wrote it
+	partial := map[string]bool{} // mirrored without some sources
 	for _, v := range a.Spec.Volumes {
-		if v.ConfigMap != nil || v.Secret != nil || v.Projected != nil {
+		switch {
+		case v.ConfigMap != nil || v.Secret != nil:
 			volumes = append(volumes, v)
-			taken[v.Name] = true
+			whole[v.Name] = true
+		case v.Projected != nil:
+			p := v.Projected.DeepCopy()
+			p.Sources = slices.DeleteFunc(p.Sources, func(src corev1.VolumeProjection) bool {
+				return src.ConfigMap == nil && src.Secret == nil && src.DownwardAPI == nil
+			})
+			if len(p.Sources) == len(v.Projected.Sources) {
+				volumes = append(volumes, v)
+				whole[v.Name] = true
+			} else if len(p.Sources) > 0 {
+				v.Projected = p
+				volumes = append(volumes, v)
+				partial[v.Name] = true
+			}
 		}
 	}
 	var mounts []corev1.VolumeMount
+	var unmirrored []string
 	for _, m := range a.Spec.VolumeMounts {
-		if taken[m.Name] {
+		if whole[m.Name] || partial[m.Name] {
 			m.ReadOnly = true
 			mounts = append(mounts, m)
 		}
 	}
+	for _, v := range a.Spec.Volumes {
+		mounted := slices.ContainsFunc(a.Spec.VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == v.Name })
+		if mounted && !whole[v.Name] {
+			unmirrored = append(unmirrored, v.Name)
+		}
+	}
 	return checkInput{
-		Owner: a, Kind: "SynapseAgent", Image: a.Spec.Image, ConfigHash: restartHash, APIKey: apiKey, Policy: policy,
+		Owner: a, Kind: "SynapseAgent", Image: a.Spec.Image, APIKey: apiKey, Policy: policy,
+		ConfigHash: restartHash + "/" + agentMountsHash(volumes, mounts, unmirrored), Generation: a.Generation,
+		RunAsRoot:        true,
+		Unmirrored:       unmirrored,
 		ImagePullSecrets: a.Spec.ImagePullSecrets, NodeSelector: agentNodeSelector(&a.Spec),
 		Tolerations: agentTolerations(&a.Spec), Affinity: a.Spec.Affinity,
 		Args:    []string{"--config", path.Join(agentConfigDir, agentConfigKey), "--check-config"},
@@ -325,6 +360,20 @@ func agentCheckInput(a *synapsev1alpha1.SynapseAgent, restartHash, apiKey string
 		},
 		CompanionVolume: "config", CompanionMountPath: agentConfigDir,
 	}
+}
+
+// agentMountsHash identifies what the check mounts, and what it cannot.
+func agentMountsHash(volumes []corev1.Volume, mounts []corev1.VolumeMount, unmirrored []string) string {
+	raw, err := json.Marshal(struct {
+		Volumes    []corev1.Volume
+		Mounts     []corev1.VolumeMount
+		Unmirrored []string
+	}{volumes, mounts, unmirrored})
+	if err != nil {
+		return "unhashable"
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // clusterIDCondition compares the cluster id the agent reports with the

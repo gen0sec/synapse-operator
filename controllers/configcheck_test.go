@@ -347,3 +347,19 @@ func TestCheckMessage_KeepsErrorLinesAndCaps(t *testing.T) {
 		t.Errorf("the cap cut a character: %q", got[len(got)-4:])
 	}
 }
+
+func TestCheckJob_PodAsRoot(t *testing.T) {
+	in := testCheckInput()
+	in.RunAsRoot = true
+	job, _ := buildCheckJob(in)
+	pod := job.Spec.Template.Spec
+	psc := pod.SecurityContext
+	if psc == nil || kptr.Deref(psc.RunAsUser, -1) != 0 || kptr.Deref(psc.RunAsGroup, -1) != 0 || kptr.Deref(psc.RunAsNonRoot, true) {
+		t.Errorf("the pod's security context is %+v, want root", psc)
+	}
+	c := pod.Containers[0].SecurityContext
+	if kptr.Deref(c.RunAsNonRoot, true) || len(c.Capabilities.Drop) != 1 || c.Capabilities.Drop[0] != "ALL" || len(c.Capabilities.Add) != 0 ||
+		kptr.Deref(c.AllowPrivilegeEscalation, true) || !kptr.Deref(c.ReadOnlyRootFilesystem, false) {
+		t.Errorf("the container's security context is %+v", c)
+	}
+}

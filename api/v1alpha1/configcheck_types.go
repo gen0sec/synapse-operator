@@ -50,4 +50,12 @@ type ConfigCheckStatus struct {
 
 	// Result is what the check concluded.
 	Result ConfigCheckResult `json:"result"`
+
+	// Generation is the metadata.generation the verdict was reached at. A
+	// refusal stands for the generation it was reached at: a later spec
+	// change is checked again, because what the check reads outside the key
+	// (a mounted Secret or ConfigMap) may have changed with it.
+	//
+	// +optional
+	Generation int64 `json:"generation,omitempty"`
 }

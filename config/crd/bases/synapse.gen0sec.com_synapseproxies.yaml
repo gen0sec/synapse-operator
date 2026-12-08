@@ -1802,6 +1802,14 @@ spec:
                   ConfigCheck is the last finished configuration check. It is not set
                   while the check is off.
                 properties:
+                  generation:
+                    description: |-
+                      Generation is the metadata.generation the verdict was reached at. A
+                      refusal stands for the generation it was reached at: a later spec
+                      change is checked again, because what the check reads outside the key
+                      (a mounted Secret or ConfigMap) may have changed with it.
+                    format: int64
+                    type: integer
                   hash:
                     description: |-
                       Hash identifies what was checked: the image and the configuration. A

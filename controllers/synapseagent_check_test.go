@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +62,23 @@ func (e *agentEnv) pod(job batchv1.Job, state corev1.ContainerState) {
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "synapse", State: state}}
 	if err := e.k8s.Status().Update(e.ctx, pod); err != nil {
 		e.t.Fatal(err)
+	}
+}
+
+// dropPods removes the pods of finished check Jobs, which nothing here
+// garbage-collects.
+func (e *agentEnv) dropPods() {
+	e.t.Helper()
+	var pods corev1.PodList
+	if err := e.k8s.List(e.ctx, &pods, client.InNamespace(e.ns)); err != nil {
+		e.t.Fatal(err)
+	}
+	for i := range pods.Items {
+		if _, ok := pods.Items[i].Labels[jobNameLabel]; ok {
+			if err := e.k8s.Delete(e.ctx, &pods.Items[i]); err != nil {
+				e.t.Fatal(err)
+			}
+		}
 	}
 }
 
@@ -233,11 +251,17 @@ func TestAgent_HotChangeIsHeldWhileTheCheckIsRefused(t *testing.T) {
 	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.IDS.HomeNet = []string{"10.0.0.0/8", "192.0.2.0/24"} })
 	e.reconcile(a)
 
+	// The spec changed, so the refusal is checked again, against the new
+	// candidate. Until that has a verdict nothing is written.
 	if e.configSecret().ResourceVersion != secret.ResourceVersion || e.daemonSet().ResourceVersion != ds.ResourceVersion {
 		t.Error("a hot change was written while the config was refused")
 	}
-	if n := len(e.checkJobs()); n != 1 {
-		t.Errorf("%d check Jobs: the hot change started one", n)
+	job := e.onlyCheckJob()
+	e.dropPods()
+	e.ran(job, 1, "error: nope\n")
+	e.reconcile(a)
+	if e.configSecret().ResourceVersion != secret.ResourceVersion || e.daemonSet().ResourceVersion != ds.ResourceVersion {
+		t.Error("a hot change was written while the config was refused")
 	}
 	c := wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionFalse, ReasonCheckConfigFailed)
 	if !strings.Contains(c.Message, "error: nope") {
@@ -257,7 +281,15 @@ func TestAgent_CheckMirrorsOnlyConfigVolumes(t *testing.T) {
 			{Name: "rules", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "my-rules"}}}},
 			{Name: "token", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "my-token"}}},
 			{Name: "mix", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
-				{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "my-rules"}}}}}}},
+				{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "my-rules"}}},
+				{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", Audience: "x"}},
+				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "my-token"}}},
+				{ClusterTrustBundle: &corev1.ClusterTrustBundleProjection{Path: "bundle", Name: kptr.To("trust")}},
+				{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{Path: "labels", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels"}}}}},
+				{PodCertificate: &corev1.PodCertificateProjection{SignerName: "example.test/signer", KeyType: "ED25519", CredentialBundlePath: "cred"}},
+			}}}},
+			{Name: "idtoken", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+				{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", Audience: "x"}}}}}},
 			{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc"}}},
 			{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		}
@@ -265,6 +297,7 @@ func TestAgent_CheckMirrorsOnlyConfigVolumes(t *testing.T) {
 			{Name: "rules", MountPath: "/etc/rules"},
 			{Name: "token", MountPath: "/etc/token"},
 			{Name: "mix", MountPath: "/etc/mix"},
+			{Name: "idtoken", MountPath: "/var/run/id"},
 			{Name: "host", MountPath: "/host-etc"},
 			{Name: "scratch", MountPath: "/scratch"},
 		}
@@ -288,7 +321,37 @@ func TestAgent_CheckMirrorsOnlyConfigVolumes(t *testing.T) {
 			t.Errorf("the user's volume %q is not in the check", name)
 		}
 	}
-	for _, name := range []string{"host", "scratch", "data", "bpffs", "debugfs", "modules", "eve-log", agentBaselineVolume} {
+	// A projection keeps what is configuration. The workload's own identity
+	// is not given to a pod that runs under another one.
+	if mix := vols["mix"].Projected; mix != nil {
+		var kinds []string
+		for _, src := range mix.Sources {
+			switch {
+			case src.ConfigMap != nil:
+				kinds = append(kinds, "configMap")
+			case src.Secret != nil:
+				kinds = append(kinds, "secret")
+			case src.DownwardAPI != nil:
+				kinds = append(kinds, "downwardAPI")
+			default:
+				kinds = append(kinds, "other")
+			}
+		}
+		if got := strings.Join(kinds, ","); got != "configMap,secret,downwardAPI" {
+			t.Errorf("the projected sources are %s, want configMap,secret,downwardAPI", got)
+		}
+	}
+	for _, v := range pod.Volumes {
+		if v.Projected == nil {
+			continue
+		}
+		for _, src := range v.Projected.Sources {
+			if src.ServiceAccountToken != nil || src.ClusterTrustBundle != nil || src.PodCertificate != nil {
+				t.Errorf("volume %q projects an identity", v.Name)
+			}
+		}
+	}
+	for _, name := range []string{"host", "scratch", "idtoken", "data", "bpffs", "debugfs", "modules", "eve-log", agentBaselineVolume} {
 		if _, ok := vols[name]; ok {
 			t.Errorf("volume %q is in the check", name)
 		}
@@ -425,4 +488,259 @@ func TestAgent_WithoutJobsConfigurationsAreAppliedUnchecked(t *testing.T) {
 			t.Errorf("requeue after %v, want 5m", res.RequeueAfter)
 		}
 	})
+}
+
+func cmVolume(name, cm string) corev1.Volume {
+	return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm}}}}
+}
+
+func scratchVolume(name string) corev1.Volume {
+	return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+}
+
+// The agent reads its files as root, with no capabilities. A check as another
+// user would refuse a `*_file` secret that only root can read.
+func TestAgent_CheckPodRunsAsRoot(t *testing.T) {
+	e := newAgentEnv(t)
+	e.withChecker(real)
+	a := e.agent()
+	e.reconcile(a)
+
+	pod := e.onlyCheckJob().Spec.Template.Spec
+	psc := pod.SecurityContext
+	if psc == nil || kptr.Deref(psc.RunAsUser, -1) != 0 || kptr.Deref(psc.RunAsGroup, -1) != 0 || kptr.Deref(psc.RunAsNonRoot, true) {
+		t.Errorf("the pod's security context is %+v, want root", psc)
+	}
+	if psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("seccomp is %+v", psc.SeccompProfile)
+	}
+	c := pod.Containers[0].SecurityContext
+	if c == nil || kptr.Deref(c.Privileged, true) || kptr.Deref(c.AllowPrivilegeEscalation, true) || !kptr.Deref(c.ReadOnlyRootFilesystem, false) ||
+		kptr.Deref(c.RunAsNonRoot, true) || c.Capabilities == nil || len(c.Capabilities.Drop) != 1 || c.Capabilities.Drop[0] != "ALL" || len(c.Capabilities.Add) != 0 {
+		t.Errorf("the container's security context is %+v", c)
+	}
+	if pod.HostNetwork || pod.HostPID || pod.HostIPC || kptr.Deref(pod.AutomountServiceAccountToken, true) {
+		t.Error("the check pod has host access or a token")
+	}
+	if got := e.onlyCheckJob().Annotations[checkKeyAnnotation]; got == "" {
+		t.Error("no key")
+	}
+}
+
+// A volume the check cannot mirror may be what Synapse refused for, so the
+// refusal is not a verdict.
+func TestAgent_RefusalWithAnUnmirroredVolumeIsNotRun(t *testing.T) {
+	withVolumes := func(volumes ...corev1.Volume) func(*synapsev1alpha1.SynapseAgentSpec) {
+		return func(s *synapsev1alpha1.SynapseAgentSpec) {
+			s.Volumes = volumes
+			for _, v := range volumes {
+				s.VolumeMounts = append(s.VolumeMounts, corev1.VolumeMount{Name: v.Name, MountPath: "/mnt/" + v.Name})
+			}
+		}
+	}
+	t.Run("IfPossible", func(t *testing.T) {
+		e := newAgentEnv(t)
+		a := e.running(withVolumes(cmVolume("rules", "my-rules"), scratchVolume("scratch")))
+		events := e.withChecker(real)
+
+		e.level(a, "debug")
+		e.reconcile(a)
+		e.ran(e.onlyCheckJob(), 1, "error: cannot open /mnt/scratch/key\n")
+		e.reconcile(a)
+
+		if !strings.Contains(e.config(), "level: debug") {
+			t.Error("the config was held back by a refusal that may come from a volume the check lacks")
+		}
+		wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+		if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckNotRun {
+			t.Errorf("status.configCheck is %+v", st)
+		}
+		var warning string
+		for _, ev := range drain(events) {
+			if strings.HasPrefix(ev, "Warning CheckConfigNotRun") {
+				warning = ev
+			}
+		}
+		if !strings.Contains(warning, "scratch") || strings.Contains(warning, "rules") {
+			t.Errorf("the Warning is %q, want it to name scratch and only scratch", warning)
+		}
+	})
+	t.Run("Required", func(t *testing.T) {
+		e := newAgentEnv(t)
+		a := e.running(e.checkPolicy(synapsev1alpha1.ConfigCheckRequired), withVolumes(scratchVolume("scratch")))
+		secret := e.configSecret()
+		e.withChecker(real)
+
+		e.level(a, "debug")
+		e.reconcile(a)
+		e.ran(e.onlyCheckJob(), 1, "error: nope\n")
+		res := e.reconcile(a)
+
+		if e.configSecret().ResourceVersion != secret.ResourceVersion {
+			t.Error("an unverified config was applied under policy Required")
+		}
+		c := wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionUnknown, ReasonCheckConfigNotRun)
+		if !strings.Contains(c.Message, "scratch") {
+			t.Errorf("message is %q", c.Message)
+		}
+		if res.RequeueAfter != 5*time.Minute {
+			t.Errorf("requeue after %v, want 5m", res.RequeueAfter)
+		}
+	})
+	t.Run("a pass stands", func(t *testing.T) {
+		e := newAgentEnv(t)
+		a := e.running(withVolumes(scratchVolume("scratch")))
+		e.withChecker(real)
+
+		e.level(a, "debug")
+		e.reconcile(a)
+		e.ran(e.onlyCheckJob(), 0, "")
+		e.reconcile(a)
+
+		if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckPassed {
+			t.Errorf("status.configCheck is %+v", st)
+		}
+	})
+	t.Run("only mirrored volumes still refuse", func(t *testing.T) {
+		e := newAgentEnv(t)
+		a := e.running(withVolumes(cmVolume("rules", "my-rules")))
+		secret := e.configSecret()
+		e.withChecker(real)
+
+		e.level(a, "debug")
+		e.reconcile(a)
+		e.ran(e.onlyCheckJob(), 1, "error: nope\n")
+		e.reconcile(a)
+
+		if e.configSecret().ResourceVersion != secret.ResourceVersion {
+			t.Error("a refused config was written")
+		}
+		wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionFalse, ReasonCheckConfigFailed)
+	})
+}
+
+// The mounts and volumes decide what Synapse reads, so they are in the key.
+// A refusal caused by a mount ends when the mount is fixed.
+func TestAgent_FixingTheMountIsChecked(t *testing.T) {
+	e := newAgentEnv(t)
+	a := e.running(func(s *synapsev1alpha1.SynapseAgentSpec) {
+		s.Volumes = []corev1.Volume{cmVolume("rules", "my-rules")}
+		s.VolumeMounts = []corev1.VolumeMount{{Name: "rules", MountPath: "/etc/wrong"}}
+	})
+	e.withChecker(real)
+
+	e.level(a, "debug")
+	e.reconcile(a)
+	first := e.onlyCheckJob()
+	e.ran(first, 1, "error: rules: no such file\n")
+	e.reconcile(a)
+	wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionFalse, ReasonCheckConfigFailed)
+
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.VolumeMounts[0].MountPath = "/etc/rules" })
+	e.reconcile(a)
+	var second batchv1.Job
+	for _, j := range e.checkJobs() {
+		if j.Name != first.Name {
+			second = j
+		}
+	}
+	if second.Name == "" {
+		t.Fatal("fixing the mount started no new check")
+	}
+	e.ran(second, 0, "")
+	e.reconcile(a)
+
+	if !strings.Contains(e.config(), "level: debug") {
+		t.Error("the config stayed held after the mount was fixed")
+	}
+	wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+}
+
+// A volume change rolls the DaemonSet, so it is checked first.
+func TestAgent_VolumeChangeIsCheckedBeforeTheRoll(t *testing.T) {
+	e := newAgentEnv(t)
+	e.withChecker(real)
+	a := e.agent(func(s *synapsev1alpha1.SynapseAgentSpec) {
+		s.Volumes = []corev1.Volume{cmVolume("rules", "my-rules")}
+		s.VolumeMounts = []corev1.VolumeMount{{Name: "rules", MountPath: "/etc/rules"}}
+	})
+	e.reconcile(a)
+	e.ran(e.onlyCheckJob(), 0, "")
+	e.reconcile(a)
+	e.dropPods()
+	ds := e.daemonSet()
+	before := e.onlyCheckJob()
+
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.Volumes[0] = cmVolume("rules", "other-rules") })
+	e.reconcile(a)
+
+	var job batchv1.Job
+	for _, j := range e.checkJobs() {
+		if j.Name != before.Name {
+			job = j
+		}
+	}
+	if job.Name == "" {
+		t.Fatal("a volume change started no check")
+	}
+	if e.daemonSet().ResourceVersion != ds.ResourceVersion {
+		t.Fatal("the DaemonSet rolled to the new volume before it was checked")
+	}
+	var vols []string
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if v.ConfigMap != nil {
+			vols = append(vols, v.ConfigMap.Name)
+		}
+	}
+	if !slices.Contains(vols, "other-rules") {
+		t.Errorf("the check mounts %v, want the new volume", vols)
+	}
+	e.ran(job, 0, "")
+	e.reconcile(a)
+	if e.daemonSet().ResourceVersion == ds.ResourceVersion {
+		t.Error("the DaemonSet did not roll after the check passed")
+	}
+}
+
+// A refusal stands for the generation it was reached at. Mirrored Secret and
+// ConfigMap content is outside the key, so a spec change that leaves the key
+// alone is checked again.
+func TestAgent_RefusalIsCheckedAgainWhenTheSpecChanges(t *testing.T) {
+	e := newAgentEnv(t)
+	a := e.running(withHomeNet("10.0.0.0/8"))
+	e.withChecker(real)
+
+	e.level(a, "debug")
+	e.reconcile(a)
+	first := e.onlyCheckJob()
+	e.ran(first, 1, "error: nope\n")
+	e.reconcile(a)
+	st := a.Status.ConfigCheck
+	if st == nil || st.Result != synapsev1alpha1.ConfigCheckFailed || st.Generation != a.Generation {
+		t.Fatalf("status.configCheck is %+v at generation %d", st, a.Generation)
+	}
+
+	// Same generation: no second run.
+	e.reconcile(a)
+	if job := e.onlyCheckJob(); job.UID != first.UID {
+		t.Fatal("a refusal was checked again without a change")
+	}
+
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.IDS.HomeNet = []string{"10.0.0.0/8", "192.0.2.0/24"} })
+	e.reconcile(a)
+	again := e.onlyCheckJob()
+	if again.UID == first.UID {
+		t.Fatal("a spec change after a refusal was not checked again")
+	}
+	e.dropPods()
+	e.ran(again, 0, "")
+	e.reconcile(a)
+
+	if !strings.Contains(e.config(), "192.0.2.0/24") {
+		t.Error("the config was not released after the new check passed")
+	}
+	wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+	if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckPassed || st.Generation != a.Generation {
+		t.Errorf("status.configCheck is %+v at generation %d", st, a.Generation)
+	}
 }

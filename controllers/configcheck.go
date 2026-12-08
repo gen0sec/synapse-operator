@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,6 +35,9 @@ const (
 
 	checkKeyAnnotation  = "synapse.gen0sec.com/check-key"
 	checkPullAnnotation = "synapse.gen0sec.com/check-pull"
+	// checkGenAnnotation is the generation a Job was made for when it checks
+	// a refusal again.
+	checkGenAnnotation = "synapse.gen0sec.com/check-generation"
 
 	// checkPatience is how long a check may go without a verdict before it
 	// counts as one that could not run.
@@ -62,6 +66,20 @@ type checkInput struct {
 	NodeSelector     map[string]string
 	Tolerations      []corev1.Toleration
 	Affinity         *corev1.Affinity
+
+	// RunAsRoot runs the check pod as uid 0, with no capabilities, for a
+	// workload that reads its files as root. Otherwise it runs as checkUID.
+	RunAsRoot bool
+	// Unmirrored names the volumes the workload mounts that the pod cannot
+	// have. A refusal may come from them, so it is no verdict.
+	Unmirrored []string
+	// Generation is the generation of the owner the check is for. A refusal
+	// reached at another generation is checked again.
+	Generation int64
+	// Recheck is the generation of a refusal that is checked again: the Job
+	// of the same key is replaced unless it was made for that generation. 0
+	// means the Job of the key stands.
+	Recheck int64
 
 	// Args are the arguments of the Synapse container.
 	Args []string
@@ -112,8 +130,15 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 		return metav1.ObjectMeta{Namespace: in.Owner.GetNamespace(), Name: name, Labels: labels}
 	}
 
+	uid := int64(checkUID)
+	if in.RunAsRoot {
+		uid = 0
+	}
 	jobMeta := meta()
 	jobMeta.Annotations = map[string]string{checkKeyAnnotation: in.Key()}
+	if in.Recheck != 0 {
+		jobMeta.Annotations[checkGenAnnotation] = strconv.FormatInt(in.Recheck, 10)
+	}
 	jobMeta.OwnerReferences = []metav1.OwnerReference{
 		*metav1.NewControllerRef(in.Owner, synapsev1alpha1.GroupVersion.WithKind(in.Kind)),
 	}
@@ -143,9 +168,9 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 					Tolerations:                  in.Tolerations,
 					Affinity:                     in.Affinity,
 					SecurityContext: &corev1.PodSecurityContext{
-						RunAsUser:      kptr.To(int64(checkUID)),
-						RunAsGroup:     kptr.To(int64(checkUID)),
-						RunAsNonRoot:   kptr.To(true),
+						RunAsUser:      kptr.To(uid),
+						RunAsGroup:     kptr.To(uid),
+						RunAsNonRoot:   kptr.To(!in.RunAsRoot),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
@@ -157,7 +182,7 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 							Privileged:               kptr.To(false),
 							AllowPrivilegeEscalation: kptr.To(false),
 							ReadOnlyRootFilesystem:   kptr.To(true),
-							RunAsNonRoot:             kptr.To(true),
+							RunAsNonRoot:             kptr.To(!in.RunAsRoot),
 							Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
 							SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 						},
@@ -309,7 +334,8 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 		return checkResult{}, err
 	case !metav1.IsControlledBy(live, in.Owner):
 		return checkResult{State: checkNotRun, Message: fmt.Sprintf("a Job named %s exists and the %s does not control it", live.Name, strings.ToLower(in.Kind[len("Synapse"):]))}, nil
-	case live.Annotations[checkKeyAnnotation] != in.Key():
+	case live.Annotations[checkKeyAnnotation] != in.Key(),
+		in.Recheck != 0 && live.Annotations[checkGenAnnotation] != strconv.FormatInt(in.Recheck, 10):
 		if err := c.remove(ctx, live); err != nil {
 			return checkResult{}, err
 		}
@@ -491,6 +517,10 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 		case prior.Result == synapsev1alpha1.ConfigCheckPassed,
 			prior.Result == synapsev1alpha1.ConfigCheckNotRun && policy == synapsev1alpha1.ConfigCheckIfPossible:
 			return checkDecision{}, nil
+		case prior.Result == synapsev1alpha1.ConfigCheckFailed && prior.Generation != in.Generation:
+			// What the check reads outside the key may have changed with
+			// the spec: the refusal is checked again.
+			in.Recheck = in.Generation
 		case prior.Result == synapsev1alpha1.ConfigCheckFailed:
 			msg := "synapse --check-config refused the configuration"
 			if valid != nil && valid.Reason == ReasonCheckConfigFailed {
@@ -504,8 +534,13 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 	if err != nil {
 		return checkDecision{}, err
 	}
+	if res.State == checkFailed && len(in.Unmirrored) > 0 {
+		// The refusal may come from a volume the check does not have.
+		res = checkResult{State: checkNotRun, Message: fmt.Sprintf("synapse refused the configuration, but the check cannot mirror the volumes %s: %s",
+			strings.Join(in.Unmirrored, ", "), res.Message)}
+	}
 	record := func(result synapsev1alpha1.ConfigCheckResult) (bool, *synapsev1alpha1.ConfigCheckStatus) {
-		return true, &synapsev1alpha1.ConfigCheckStatus{Hash: key, Result: result}
+		return true, &synapsev1alpha1.ConfigCheckStatus{Hash: key, Result: result, Generation: in.Generation}
 	}
 	var d checkDecision
 	switch res.State {
