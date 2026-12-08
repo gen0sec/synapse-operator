@@ -10,6 +10,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -339,6 +340,7 @@ func main() {
 		}
 	}
 
+	var jobsMissing string
 	if proxyController {
 		// Before the manager: one that cannot read SynapseProxy resources
 		// would wait for them forever and start nothing.
@@ -350,6 +352,26 @@ func main() {
 		if err := controllers.CheckProxyAccess(context.Background(), cl, watchedNamespace); err != nil {
 			setupLog.Error(err, "--proxy-controller cannot run")
 			os.Exit(1)
+		}
+		// A cache of Jobs the operator may not list stops the manager, so
+		// without the rule there is no cache and configurations go
+		// unchecked.
+		jobsMissing, err = controllers.CheckJobAccess(context.Background(), cl, watchedNamespace)
+		if err != nil {
+			setupLog.Error(err, "--proxy-controller cannot run")
+			os.Exit(1)
+		}
+		if jobsMissing == "" {
+			// The check Jobs are the only Jobs the operator cares about: a
+			// cache of every Job in the cluster would be a cost for nothing.
+			if mgrOptions.Cache.ByObject == nil {
+				mgrOptions.Cache.ByObject = map[client.Object]cache.ByObject{}
+			}
+			if _, set := mgrOptions.Cache.ByObject[&batchv1.Job{}]; !set {
+				mgrOptions.Cache.ByObject[&batchv1.Job{}] = cache.ByObject{
+					Label: labels.SelectorFromSet(labels.Set{"synapse.gen0sec.com/part": "check"}),
+				}
+			}
 		}
 	}
 
@@ -466,7 +488,7 @@ func main() {
 	}
 
 	if proxyController {
-		if err = controllers.SetupProxyControllers(context.Background(), mgr, clusterDomain, watchedNamespace); err != nil {
+		if err = controllers.SetupProxyControllers(context.Background(), mgr, clusterDomain, watchedNamespace, jobsMissing); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SynapseProxy")
 			os.Exit(1)
 		}

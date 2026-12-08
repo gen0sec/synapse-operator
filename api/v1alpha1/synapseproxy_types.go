@@ -169,6 +169,12 @@ type SynapseProxySpec struct {
 	// +optional
 	Logging *LoggingSpec `json:"logging,omitempty"`
 
+	// ConfigCheck sets whether Synapse checks a configuration before the
+	// running pods are given it. Unset is IfPossible.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckSpec `json:"configCheck,omitempty"`
+
 	// Platform connects the proxy to the Gen0Sec platform.
 	//
 	// +optional
@@ -469,6 +475,12 @@ type SynapseProxyStatus struct {
 	//
 	// +optional
 	ConfigHash string `json:"configHash,omitempty"`
+
+	// ConfigCheck is the last finished configuration check. It is not set
+	// while the check is off.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckStatus `json:"configCheck,omitempty"`
 
 	// Replicas is the number of proxy pods.
 	//

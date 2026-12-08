@@ -64,6 +64,37 @@ rules:
       - watch
       - create
       - patch
+  # The configuration check: one Job per configuration and image, run before a
+  # configuration reaches the Deployment, and replaced by a newer one.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      # Keeps a pull failure on the Job, whose pod is gone once it times out.
+      - patch
+  # The check's stub routes file is owned by its Job. A cluster that enforces
+  # owner-reference permissions asks for this before it allows that.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs/finalizers
+    verbs:
+      - update
+  # The pods of a check Job: whether it ran, and what it said.
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
   # Which configuration Secrets are still mounted by pods of an earlier
   # rollout, and so must be kept.
   - apiGroups:

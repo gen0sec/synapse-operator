@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -100,6 +102,99 @@ func TestCheckProxyAccess(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "config/proxy-controller") {
 			t.Errorf("an unreachable API server is blamed on the install: %v", err)
+		}
+	})
+}
+
+func TestCheckJobAccess(t *testing.T) {
+	ctx := context.Background()
+	admin := rbacAdmin(t)
+	as := func(cfg *rest.Config) client.Client {
+		c, err := client.New(cfg, client.Options{Scheme: proxyTestScheme(t)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	role, _ := loadProxyRole(t)
+
+	t.Run("the role as shipped", func(t *testing.T) {
+		own, binding := ownCopy(t, role)
+		cfg, _ := operatorHolding(t, admin, own, binding)
+		for _, ns := range []string{"", "some-namespace"} {
+			missing, err := CheckJobAccess(ctx, as(cfg), ns)
+			if err != nil || missing != "" {
+				t.Errorf("namespace %q: missing %q, err %v; want neither", ns, missing, err)
+			}
+		}
+	})
+
+	t.Run("no rule for Jobs", func(t *testing.T) {
+		cfg := rest.CopyConfig(apiServer(t))
+		cfg.Impersonate = rest.ImpersonationConfig{UserName: fmt.Sprintf("system:serviceaccount:synapse-os:nobody-%d", rbacTestRuns.Add(1))}
+		missing, err := CheckJobAccess(ctx, as(cfg), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, verb := range []string{"list", "watch", "create", "delete", "patch"} {
+			if !strings.Contains(missing, verb) {
+				t.Errorf("%q does not name %q", missing, verb)
+			}
+		}
+	})
+
+	for _, verb := range []string{"watch", "create", "delete", "patch"} {
+		t.Run("only "+verb+" is missing", func(t *testing.T) {
+			var verbs []string
+			for _, v := range []string{"get", "list", "watch", "create", "delete", "patch"} {
+				if v != verb {
+					verbs = append(verbs, v)
+				}
+			}
+			name := fmt.Sprintf("jobs-access-%d", rbacTestRuns.Add(1))
+			// By hand: operatorHolding insists that get, list and watch go
+			// together, which is the point of this role not to.
+			cr := roleOf(name, nil)
+			cr.Rules = []rbacv1.PolicyRule{{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: verbs}}
+			binding := bindingOf(name)
+			for _, obj := range []client.Object{cr, binding} {
+				if err := admin.Create(ctx, obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+			user := "system:serviceaccount:synapse-os:" + name
+			eventually(t, "the role takes effect", func() string {
+				review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+					User:               user,
+					ResourceAttributes: &authorizationv1.ResourceAttributes{Group: "batch", Resource: "jobs", Verb: "list"},
+				}}
+				if err := admin.Create(ctx, review); err != nil {
+					t.Fatal(err)
+				}
+				if !review.Status.Allowed {
+					return user + " may not list jobs yet"
+				}
+				return ""
+			})
+			cfg := rest.CopyConfig(apiServer(t))
+			cfg.Impersonate = rest.ImpersonationConfig{UserName: user}
+			missing, err := CheckJobAccess(ctx, as(cfg), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if missing != verb {
+				t.Errorf("missing is %q, want %q", missing, verb)
+			}
+		})
+	}
+
+	t.Run("anything else is passed on as it is", func(t *testing.T) {
+		down := errors.New("connection refused")
+		c := fake.NewClientBuilder().WithScheme(proxyTestScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return down },
+		}).Build()
+		if _, err := CheckJobAccess(ctx, c, ""); !errors.Is(err, down) {
+			t.Fatalf("got %v, want the client's own error", err)
 		}
 	})
 }

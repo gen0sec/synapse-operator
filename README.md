@@ -256,6 +256,24 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
   - Without `HOME_NET`, Synapse counts `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` as home. The operator renders no `HOME_NET` for a `SynapseProxy`, so this applies to every one. A rule such as `ids.src_home_net == 1` now matches private sources too, and a rule written for internet sources only (`ids.src_home_net == 0`) no longer matches them. To decide it yourself, set `ids.address_vars.HOME_NET` in `spec.config`. The operator does not own that key on a `SynapseProxy`. Synapse's own default is written `[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]`.
   - A `force_https` redirect answers `308` to a method other than GET and HEAD, which keep `301`, so a client repeats a POST as a POST. `:443` is left out of the `Location` header.
 
+### Configuration check
+
+Before a configuration reaches the Deployment, the operator runs the proxy's own image with `synapse --check-config` against it, in a Job. The Job mounts the same rendered configuration as the workload, API key included, and an empty routes file. It has no certificates, no sticky-session key and no data directory. It runs as a non-root user with a read-only root filesystem and no capabilities. The image MUST be Synapse 0.8.9 or newer; an older one has no such flag, and the check cannot run.
+
+`spec.configCheck.policy` says what to do when the check gives no answer:
+
+| Policy | Check could not run (Jobs forbidden, no verdict in 120 s, any exit code but 0 and 1) |
+| --- | --- |
+| `IfPossible` (default) | The configuration is applied, with a Warning event `CheckConfigNotRun`. |
+| `Required` | The configuration is held, with `ConfigValid` Unknown and reason `CheckConfigNotRun`, and after 5 minutes a new Job replaces the one that gave no answer, and runs the check again. |
+| `Off` | No Job is created. |
+
+Whatever the policy, a refusal (exit 1) holds the configuration: `ConfigValid` is False with reason `CheckConfigFailed` and Synapse's error lines, with the API key redacted. A check still running holds it with reason `CheckPending`, and an image that cannot be pulled with `CheckImageNotPulled`. A held configuration leaves the running Deployment and its configuration Secret as they are, and nothing is pruned.
+
+A check is valid for one image and one configuration. `status.configCheck` records which, and its result, so a finished check is not run again once its Job is gone. A newer spec replaces a check still running for an older one. An image that cannot be pulled keeps that verdict after the Job's deadline has removed its pod.
+
+The operator needs the `batch` `jobs` grants (get, list, watch, create, delete and patch, and `jobs/finalizers`) and `pods` read access, all in `config/proxy-controller/rbac.yaml`. The operator asks the API server at startup whether it may list, watch, create, delete and patch Jobs. If it may not, it starts without watching Jobs and runs no check: policy `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. The log says which verbs are missing. The check is made once, at startup: restart the operator after the role is fixed.
+
 ### Gateway API for a `SynapseProxy`
 
 Where the cluster has the Gateway API's CRDs, a proxy serves Gateways as well. A `GatewayClass` names the proxy, as an `IngressClass` does:
