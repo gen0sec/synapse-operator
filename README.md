@@ -274,6 +274,33 @@ A check is valid for one image and one configuration. `status.configCheck` recor
 
 The operator needs the `batch` `jobs` grants (get, list, watch, create, delete and patch, and `jobs/finalizers`) and `pods` read access, all in `config/proxy-controller/rbac.yaml`. The operator asks the API server at startup whether it may list, watch, create, delete and patch Jobs. If it may not, it starts without watching Jobs and runs no check: policy `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. The log says which verbs are missing. The check is made once, at startup: restart the operator after the role is fixed.
 
+### Custom response pages
+
+`spec.responsePages` replaces the pages Synapse answers with. It names a ConfigMap in the proxy's namespace and, for each of `block`, `deny`, `challenge`, `challengeFailed`, `rateLimited`, `error` and `requestError`, the keys that hold the `html`, `json` and `text` templates. Each page MAY set `csp`, or `disableCSP: true`, but not both. These are the global pages. At least one page MUST be set, and so MUST at least one field of it.
+
+```yaml
+spec:
+  responsePages:
+    configMapRef: {name: edge-pages}
+    block:
+      html: block.html
+      json: block.json
+      csp: "default-src 'none'; style-src 'nonce-{nonce}'"
+    challenge:
+      html: challenge.html
+```
+
+Synapse ships reference templates in `crates/synapse-waf/templates/response_pages/`: `block`, `deny`, `error`, `rate_limited` and `request_error`, each as `.html`, `.json` and `.txt`, and `challenge.html`. A `challenge` page MUST call `captcha_form()` exactly once.
+
+- **Pages need Synapse 0.8.10.** Synapse 0.8.9 refuses the `response_pages` key, so the check below refuses the configuration.
+- **A file is at most 256 KiB, and the files together are at most 256 KiB.** They MUST be UTF-8. `ConfigValid` is false with `ResponsePagesSourceNotFound`, `ResponsePagesKeyNotFound`, `ResponsePagesTooLarge` or `ResponsePagesInvalid` when the ConfigMap or a key is missing, or a file breaks a limit. The Deployment stays as it was.
+- **The templates travel in the routes ConfigMap `<name>-upstreams`,** as `page.global.<page>.<html|json|txt>`, beside `upstreams.yaml`. Synapse reloads a template when it changes, so an edit rolls no pod and leaves `upstreams.yaml` as it was. A change of the `csp` settings or of the set of pages changes `upstreams.yaml`, which Synapse reloads as well.
+- **A set is served only after the configuration check passed it.** The check Job compiles the set from a copy of the routes file that holds the pages, and its key includes the content of every file. Only a set that passed is copied to `<name>-response-pages`, which the operator owns and no pod mounts. The routes controller reads that copy and never your ConfigMap. A refused or unchecked edit leaves the set that passed in place.
+- **When the check cannot run** under `IfPossible`, the configuration applies and the new pages are held, with the `CheckConfigNotRun` warning. Under `Required` the whole configuration is held.
+- **With `spec.configCheck.policy: Off` the pages are served unchecked.** Check them by hand first, with `synapse --check-config --upstream-conf <routes file>`, against a routes file that holds the `response_pages` block.
+- **Unsetting `spec.responsePages` stops the pages.** The copy is emptied, and the routes ConfigMap loses its `page.*` keys. Keys that are not the operator's are left alone.
+- **The routes ConfigMap counts the page files** towards its size limit. Older modes that render no routes ConfigMap serve no pages.
+
 ### Gateway API for a `SynapseProxy`
 
 Where the cluster has the Gateway API's CRDs, a proxy serves Gateways as well. A `GatewayClass` names the proxy, as an `IngressClass` does:
