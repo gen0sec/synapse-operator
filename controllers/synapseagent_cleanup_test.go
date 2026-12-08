@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"k8s.io/apimachinery/pkg/types"
 	"path"
 	"slices"
 	"strings"
@@ -93,7 +94,7 @@ func (e *agentEnv) cleanupJobs() []batchv1.Job {
 func (e *agentEnv) kubelet(job *batchv1.Job, exit int32) {
 	e.t.Helper()
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name, jobControllerUIDLabel: string(job.UID)}},
 		Spec:       corev1.PodSpec{NodeName: job.Spec.Template.Spec.NodeName, Containers: []corev1.Container{{Name: "cleanup", Image: testCleanupImage}}},
 	}
 	e.create(pod)
@@ -585,5 +586,144 @@ func TestAgentCleanup_ATerminatingNamespaceDoesNotHoldTheDelete(t *testing.T) {
 	}
 	if ev := e.events(); !strings.Contains(ev, "Warning "+ReasonBaselineCleanupSkipped) {
 		t.Errorf("events:\n%s", ev)
+	}
+}
+
+func (e *agentEnv) podGone(name string) {
+	e.t.Helper()
+	if err := e.k8s.Delete(e.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: name}}, client.GracePeriodSeconds(0)); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// A DaemonSet of the agent's name that the agent does not control is not the
+// operator's to delete. Its pods count as pods that stand.
+func TestAgentCleanup_ADaemonSetTheAgentDoesNotControlIsLeftAlone(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	if err := e.k8s.Delete(e.ctx, e.daemonSet()); err != nil {
+		t.Fatal(err)
+	}
+	labels := agentSelector(a)
+	foreign := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: e.name},
+		Spec: appsv1.DaemonSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "x", Image: "example.test/x:1"}}},
+			},
+		},
+	}
+	e.create(foreign)
+	e.agentPod("agent-a", "node-a")
+	e.deleteAgent(a)
+	e.reconcile(nil)
+	e.reconcile(nil)
+	var still appsv1.DaemonSet
+	if !e.get(e.name, &still) || still.UID != foreign.UID || still.DeletionTimestamp != nil {
+		t.Fatal("a DaemonSet the agent does not control was deleted")
+	}
+	if n := len(e.cleanupJobs()); n != 0 {
+		t.Errorf("%d Jobs beside a pod that stands", n)
+	}
+}
+
+func TestAgentCleanup_OurDaemonSetIsDeletedByUID(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	uid := e.daemonSet().UID
+	var got *types.UID
+	e.agents.Client = e.failJobs(interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		if _, ok := obj.(*appsv1.DaemonSet); ok {
+			var o client.DeleteOptions
+			o.ApplyOptions(opts)
+			if o.Preconditions != nil {
+				got = o.Preconditions.UID
+			}
+		}
+		return c.Delete(ctx, obj, opts...)
+	}})
+	e.agentPod("agent-a", "node-a")
+	e.deleteAgent(a)
+	e.reconcile(nil)
+	if got == nil || *got != uid {
+		t.Errorf("DaemonSet deleted with precondition %v, want UID %s", got, uid)
+	}
+	if e.get(e.name, &appsv1.DaemonSet{}) {
+		t.Error("the agent's own DaemonSet was not deleted")
+	}
+}
+
+// One pod that does not stop holds back its own node, not the others.
+func TestAgentCleanup_AStuckPodHoldsOnlyItsNode(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	e.agentPod("agent-a", "node-a")
+	e.agentPod("agent-b", "node-b")
+	e.deleteAgent(a)
+	e.reconcile(nil)
+	e.podGone("agent-b")
+	e.reconcile(nil)
+	jobs := e.cleanupJobs()
+	if len(jobs) != 1 || jobs[0].Spec.Template.Spec.NodeName != "node-b" {
+		t.Fatalf("Jobs = %d, want one, for node-b", len(jobs))
+	}
+	e.kubelet(&jobs[0], 0)
+	e.events()
+	now := time.Now().Add(301 * time.Second)
+	e.agents.Now = func() time.Time { return now }
+	e.reconcile(nil)
+	if !e.gone() {
+		t.Fatal("the delete hangs on the stuck pod")
+	}
+	ev := e.events()
+	if !strings.Contains(ev, "Warning "+ReasonBaselineCleanupSkipped) || !strings.Contains(ev, "node-a") || strings.Contains(ev, "node-b (") {
+		t.Errorf("events:\n%s", ev)
+	}
+}
+
+// A Job of an older agent of the same name is not this agent's answer.
+func TestAgentCleanup_AJobOfAnOlderAgentIsReplaced(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	e.agentPod("agent-a", "node-a")
+	stale := buildCleanupJob(a, "node-a", testCleanupImage)
+	stale.Labels[cleanupUIDLabel] = "an-older-agent"
+	e.create(stale)
+	e.kubelet(stale, 0)
+	e.deleteAgent(a)
+	e.reconcile(nil)
+	e.podsGo()
+	e.reconcile(nil)
+	if e.gone() {
+		t.Fatal("the answer of an older agent's Job released the delete")
+	}
+	if ev := e.events(); strings.Contains(ev, ReasonBaselineRemoved) {
+		t.Errorf("events:\n%s", ev)
+	}
+	jobs := e.cleanupJobs()
+	if len(jobs) != 1 || jobs[0].UID == stale.UID || jobs[0].Labels[cleanupUIDLabel] != string(a.UID) {
+		t.Fatalf("the older Job was not replaced by one of this agent: %d Jobs", len(jobs))
+	}
+}
+
+// What is left pending when the delete gives up does not run later.
+func TestAgentCleanup_PendingJobsAreDroppedWhenTheDeleteGivesUp(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	e.agentPod("agent-a", "node-a")
+	e.deleteAndLetPodsGo(a)
+	if len(e.cleanupJobs()) != 1 {
+		t.Fatal("no Job")
+	}
+	now := time.Now().Add(301 * time.Second)
+	e.agents.Now = func() time.Time { return now }
+	e.reconcile(nil)
+	if !e.gone() {
+		t.Fatal("not released")
+	}
+	if n := len(e.cleanupJobs()); n != 0 {
+		t.Errorf("%d pending Jobs left to run after the delete gave up", n)
 	}
 }

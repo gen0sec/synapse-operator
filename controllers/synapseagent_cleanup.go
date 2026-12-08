@@ -37,6 +37,11 @@ const (
 	// cleanupForLabel names the agent a cleanup Job belongs to. It is not
 	// agentLabel: the DaemonSet selects on that one.
 	cleanupForLabel = "synapse.gen0sec.com/cleanup-for"
+	// cleanupUIDLabel names the agent, by UID, that a cleanup Job was made
+	// for: an older agent of the same name leaves Jobs that are not its.
+	cleanupUIDLabel = "synapse.gen0sec.com/cleanup-uid"
+	// jobControllerUIDLabel is set by the Job controller on a Job's pods.
+	jobControllerUIDLabel = "batch.kubernetes.io/controller-uid"
 	// agentCleanupNodesAnnotation holds the nodes the agent ran on when it was
 	// deleted, comma-separated. The pods are gone by the time the Jobs run.
 	agentCleanupNodesAnnotation = "synapse.gen0sec.com/cleanup-nodes"
@@ -154,6 +159,7 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 			msg = "the baseline file was not removed from: " + strings.Join(notDone, ", ")
 		}
 		r.event(agent, corev1.EventTypeWarning, ReasonBaselineCleanupSkipped, msg)
+		r.dropJobs(ctx, agent)
 		return r.release(ctx, agent)
 	}
 	// fail bounds every error path by the deadline. What retrying cannot
@@ -205,25 +211,31 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 	}
 
 	// An agent pod writes the file again as it stops, and every 300 seconds
-	// while it runs. The Jobs wait until none is left.
-	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace, Name: agent.Name}}
-	if err := r.Delete(ctx, ds, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+	// while it runs. A node gets its Job once none is left on it. The
+	// DaemonSet is deleted only when the agent controls it, and by UID.
+	var ds appsv1.DaemonSet
+	switch err := reader.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name}, &ds); {
+	case apierrors.IsNotFound(err):
+	case err != nil:
 		return fail(err)
+	case metav1.IsControlledBy(&ds, agent):
+		if err := r.Delete(ctx, &ds, client.PropagationPolicy(metav1.DeletePropagationBackground),
+			client.Preconditions{UID: &ds.UID}); client.IgnoreNotFound(err) != nil && !apierrors.IsConflict(err) {
+			return fail(err)
+		}
 	}
 	var standing corev1.PodList
 	if err := reader.List(ctx, &standing, client.InNamespace(agent.Namespace), client.MatchingLabels(agentSelector(agent))); err != nil {
 		return fail(err)
 	}
-	if len(standing.Items) > 0 {
-		if left > 0 {
-			return ctrl.Result{RequeueAfter: min(cleanupPoll, max(left, time.Second))}, nil
-		}
-		return skip(fmt.Sprintf("an agent pod was still running after %d seconds", int(timeout.Seconds())))
+	held := map[string]bool{}
+	for i := range standing.Items {
+		held[standing.Items[i].Spec.NodeName] = true
 	}
 
 	var jobs batchv1.JobList
 	if err := reader.List(ctx, &jobs, client.InNamespace(agent.Namespace),
-		client.MatchingLabels{proxyPartLabel: proxyPartCleanup, cleanupForLabel: agent.Name}); err != nil {
+		client.MatchingLabels{proxyPartLabel: proxyPartCleanup, cleanupForLabel: agent.Name, cleanupUIDLabel: string(agent.UID)}); err != nil {
 		return fail(err)
 	}
 	byNode := map[string]*batchv1.Job{}
@@ -231,19 +243,36 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 		byNode[jobs.Items[i].Spec.Template.Spec.NodeName] = &jobs.Items[i]
 	}
 
-	var pending, failed []string
+	var pending, failed, stuck []string
 	for _, node := range nodes {
+		if held[node] {
+			stuck = append(stuck, node)
+			continue
+		}
 		job := byNode[node]
 		if job == nil {
 			job = buildCleanupJob(agent, node, r.cleanupImage())
-			if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
+			err := r.Create(ctx, job)
+			if apierrors.IsAlreadyExists(err) {
+				// A Job of an older agent of the same name: not this agent's.
+				var old batchv1.Job
+				if gerr := reader.Get(ctx, client.ObjectKeyFromObject(job), &old); gerr == nil && old.Labels[cleanupUIDLabel] != string(agent.UID) {
+					if derr := r.Delete(ctx, &old, client.PropagationPolicy(metav1.DeletePropagationBackground),
+						client.Preconditions{UID: &old.UID}); client.IgnoreNotFound(derr) != nil {
+						return fail(derr)
+					}
+					err = r.Create(ctx, job)
+				}
+			}
+			if err != nil && !apierrors.IsAlreadyExists(err) {
 				return fail(err)
 			}
 			pending = append(pending, node)
 			continue
 		}
 		var jobPods corev1.PodList
-		if err := reader.List(ctx, &jobPods, client.InNamespace(agent.Namespace), client.MatchingLabels{jobNameLabel: job.Name}); err != nil {
+		if err := reader.List(ctx, &jobPods, client.InNamespace(agent.Namespace),
+			client.MatchingLabels{jobNameLabel: job.Name, jobControllerUIDLabel: string(job.UID)}); err != nil {
 			return fail(err)
 		}
 		switch cleanupVerdict(job, jobPods.Items) {
@@ -255,7 +284,7 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 		}
 	}
 
-	if len(pending) > 0 && left > 0 {
+	if (len(pending) > 0 || len(stuck) > 0) && left > 0 {
 		return ctrl.Result{RequeueAfter: min(cleanupPoll, max(left, time.Second))}, nil
 	}
 
@@ -266,24 +295,31 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 	for _, node := range pending {
 		notDone = append(notDone, fmt.Sprintf("%s (no answer in %d seconds)", node, int(timeout.Seconds())))
 	}
+	for _, node := range stuck {
+		notDone = append(notDone, fmt.Sprintf("%s (an agent pod was still running after %d seconds)", node, int(timeout.Seconds())))
+	}
 	if len(notDone) > 0 {
 		r.event(agent, corev1.EventTypeWarning, ReasonBaselineCleanupSkipped,
 			"the baseline file was not removed from: "+strings.Join(notDone, ", "))
 	} else {
 		r.event(agent, corev1.EventTypeNormal, ReasonBaselineRemoved, fmt.Sprintf("removed the baseline file on %d node(s)", len(nodes)))
 	}
-	// The Jobs are not the agent's children, so nothing else removes them
-	// before their TTL.
+	r.dropJobs(ctx, agent)
+	return r.release(ctx, agent)
+}
+
+// dropJobs deletes the cleanup Jobs this agent made. They are not its
+// children, so nothing else removes them before their TTL, and a Job still
+// pending must not run once the delete has given up on it.
+func (r *SynapseAgentReconciler) dropJobs(ctx context.Context, agent *synapsev1alpha1.SynapseAgent) {
+	var jobs batchv1.JobList
+	if err := r.liveReader().List(ctx, &jobs, client.InNamespace(agent.Namespace),
+		client.MatchingLabels{proxyPartLabel: proxyPartCleanup, cleanupForLabel: agent.Name, cleanupUIDLabel: string(agent.UID)}); err != nil {
+		return
+	}
 	for i := range jobs.Items {
 		_ = r.Delete(ctx, &jobs.Items[i], client.PropagationPolicy(metav1.DeletePropagationBackground))
 	}
-	for _, node := range nodes {
-		if byNode[node] == nil {
-			_ = r.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace, Name: cleanupJobName(agent.Name, node)}},
-				client.PropagationPolicy(metav1.DeletePropagationBackground))
-		}
-	}
-	return r.release(ctx, agent)
 }
 
 type cleanupState int
@@ -346,6 +382,7 @@ func buildCleanupJob(agent *synapsev1alpha1.SynapseAgent, node, image string) *b
 	labels := map[string]string{
 		proxyPartLabel:                 proxyPartCleanup,
 		cleanupForLabel:                agent.Name,
+		cleanupUIDLabel:                string(agent.UID),
 		"app.kubernetes.io/managed-by": "synapse-operator",
 	}
 	podLabels := map[string]string{}

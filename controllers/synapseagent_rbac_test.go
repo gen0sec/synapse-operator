@@ -387,7 +387,7 @@ func (s *agentStory) run() bool {
 		if len(jobs.Items) == 1 && !played {
 			job := &jobs.Items[0]
 			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name}},
+				ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name, jobControllerUIDLabel: string(job.UID)}},
 				Spec:       corev1.PodSpec{NodeName: "worker-1", Containers: []corev1.Container{{Name: "cleanup", Image: "example.test/busybox:1"}}},
 			}
 			s.create(pod)
