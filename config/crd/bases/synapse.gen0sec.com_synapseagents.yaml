@@ -1061,6 +1061,57 @@ spec:
                   the operator itself sets is refused, not overridden.
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              eastWest:
+                description: |-
+                  EastWest configures what the agent learns about traffic between
+                  workloads.
+                properties:
+                  baseline:
+                    description: |-
+                      Baseline keeps the learned edge baseline in a file on the node, so it
+                      survives a pod roll. With it set, east_west.baseline in spec.config is
+                      refused.
+                    properties:
+                      enabled:
+                        description: |-
+                          Enabled turns the baseline on. The operator then keeps its file on the
+                          node.
+                        type: boolean
+                      hostPath:
+                        description: |-
+                          HostPath is the node directory that holds the baseline file. Unset
+                          means /var/lib/synapse-operator/agents/<namespace>/<name>. It is a
+                          guard against accidents, not a security boundary: the agent pod is
+                          privileged.
+                        maxLength: 200
+                        type: string
+                      learningSeconds:
+                        description: |-
+                          LearningSeconds is how long a node learns before it reports an edge as
+                          new. Unset leaves Synapse's default.
+                        format: int64
+                        minimum: 3600
+                        type: integer
+                      newEdgeTTLSeconds:
+                        description: |-
+                          NewEdgeTTLSeconds is how long an unseen edge stays new before it joins
+                          the baseline. Unset leaves Synapse's default.
+                        format: int64
+                        maximum: 604800
+                        minimum: 60
+                        type: integer
+                    required:
+                    - enabled
+                    type: object
+                    x-kubernetes-validations:
+                    - message: hostPath is only for an enabled baseline
+                      rule: '!has(self.hostPath) || self.enabled'
+                    - message: hostPath must be an absolute path under /var/lib/,
+                        with a directory name and no empty, . or .. segment
+                      rule: '!has(self.hostPath) || (self.hostPath.matches(''^/var/lib/[^/]+(/[^/]+)*$'')
+                        && !self.hostPath.split(''/'').exists(s, s == ''.'' || s ==
+                        ''..''))'
+                type: object
               excludeTags:
                 description: ExcludeTags drop the rules with a matching tag. Same
                   syntax as tags.

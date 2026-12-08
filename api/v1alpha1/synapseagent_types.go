@@ -159,6 +159,12 @@ type SynapseAgentSpec struct {
 	// +optional
 	IDS *AgentIDSSpec `json:"ids,omitempty"`
 
+	// EastWest configures what the agent learns about traffic between
+	// workloads.
+	//
+	// +optional
+	EastWest *AgentEastWestSpec `json:"eastWest,omitempty"`
+
 	// Snippet runs Lua snippets from a ConfigMap in the flow phase. A snippet
 	// Synapse cannot load is logged, and Synapse runs without snippets. Set
 	// snippet.required in spec.config to make that a failed start instead.
@@ -291,6 +297,50 @@ type AgentCaptureSpec struct {
 	//
 	// +optional
 	ObservePodVeths *bool `json:"observePodVeths,omitempty"`
+}
+
+// AgentEastWestSpec configures the east-west settings of the agent.
+type AgentEastWestSpec struct {
+	// Baseline keeps the learned edge baseline in a file on the node, so it
+	// survives a pod roll. With it set, east_west.baseline in spec.config is
+	// refused.
+	//
+	// +optional
+	Baseline *EdgeBaselineSpec `json:"baseline,omitempty"`
+}
+
+// EdgeBaselineSpec configures the learned edge baseline.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.hostPath) || self.enabled",message="hostPath is only for an enabled baseline"
+// +kubebuilder:validation:XValidation:rule="!has(self.hostPath) || (self.hostPath.matches('^/var/lib/[^/]+(/[^/]+)*$') && !self.hostPath.split('/').exists(s, s == '.' || s == '..'))",message="hostPath must be an absolute path under /var/lib/, with a directory name and no empty, . or .. segment"
+type EdgeBaselineSpec struct {
+	// Enabled turns the baseline on. The operator then keeps its file on the
+	// node.
+	Enabled bool `json:"enabled"`
+
+	// LearningSeconds is how long a node learns before it reports an edge as
+	// new. Unset leaves Synapse's default.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=3600
+	LearningSeconds *int64 `json:"learningSeconds,omitempty"`
+
+	// NewEdgeTTLSeconds is how long an unseen edge stays new before it joins
+	// the baseline. Unset leaves Synapse's default.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=604800
+	NewEdgeTTLSeconds *int64 `json:"newEdgeTTLSeconds,omitempty"`
+
+	// HostPath is the node directory that holds the baseline file. Unset
+	// means /var/lib/synapse-operator/agents/<namespace>/<name>. It is a
+	// guard against accidents, not a security boundary: the agent pod is
+	// privileged.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=200
+	HostPath string `json:"hostPath,omitempty"`
 }
 
 // AgentLoggingSpec configures the agent's own logs and its EVE log.

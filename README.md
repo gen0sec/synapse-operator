@@ -611,6 +611,28 @@ Keys with a typed field are refused in `spec.config`: `platform.identity.enabled
 
 **Checking it.** Two advisory conditions say whether the setup is sound. Neither touches `Ready`, and neither looks at what Synapse does at run time. Both are absent unless `spec.platform.identity.enabled` is `true`. See Status for the reasons.
 
+### Edge baseline
+
+`spec.eastWest.baseline` keeps the edge baseline that Synapse learns in a file on the node, so it survives a pod roll. It is off unless `enabled` is true. With the field set, `east_west.baseline.enabled`, `.path`, `.learning_secs` and `.new_edge_ttl_secs` in `spec.config` are refused. With it unset, those keys pass through as before.
+
+```yaml
+spec:
+  eastWest:
+    baseline:
+      enabled: true
+      learningSeconds: 86400     # at least 3600; unset leaves Synapse's default
+      newEdgeTTLSeconds: 3600    # 60 to 604800; unset leaves Synapse's default
+      hostPath: /var/lib/synapse-agents/edge   # optional, under /var/lib/
+```
+
+- **Every node learns for itself.** The file is per node. A node younger than `learningSeconds` reports nothing. A new node, or one whose file was removed, starts the window again.
+- **The file lives on the node.** The operator mounts a node directory read-write at `/var/lib/synapse-baseline` and sets the file to `edge-baseline.bin` in it. The directory is `/var/lib/synapse-operator/agents/<namespace>/<name>` unless `hostPath` names another under `/var/lib/`. The operator creates it.
+- **Deleting the agent leaves the file.** To remove it, run this on each node: `rm -rf /var/lib/synapse-operator/agents/<namespace>/<name>`. With a `hostPath`, remove only the file: `rm -f <hostPath>/edge-baseline.bin`. A `hostPath` SHOULD be a directory that only this agent uses: two agents on one node that share it write the same file.
+- **An agent of the same name resumes.** A re-created agent with the same namespace and name finds the file and carries on. Use a new name for a fresh baseline.
+- **A Synapse older than 0.8.10 has no edge baseline.** After a rollback it ignores the block and reports no new edges. The file stays on the node, and 0.8.10 resumes from it.
+- **`hostPath` is a guard against accidents, not a security boundary:** the pod is privileged. The path MUST be under `/var/lib/`, with no `.` or `..` segment, and it is allowed only with `enabled: true`.
+- **Any change to the baseline rolls the DaemonSet.** The name `edge-baseline` and the path `/var/lib/synapse-baseline` are reserved in `spec.volumes` and `spec.volumeMounts` while the baseline is on.
+
 ### Status
 
 | Condition | Meaning |

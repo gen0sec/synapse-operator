@@ -359,6 +359,59 @@ func TestAgentDaemonSet_EveFile(t *testing.T) {
 	}
 }
 
+func baselineVolumeOf(t *testing.T, d *appsv1.DaemonSet) (*corev1.Volume, *corev1.VolumeMount) {
+	t.Helper()
+	var volume *corev1.Volume
+	var mount *corev1.VolumeMount
+	for i, v := range agentPodSpec(d).Volumes {
+		if v.Name == "edge-baseline" {
+			volume = &agentPodSpec(d).Volumes[i]
+		}
+	}
+	c := agentContainer(t, d)
+	for i, m := range c.VolumeMounts {
+		if m.Name == "edge-baseline" {
+			mount = &c.VolumeMounts[i]
+		}
+	}
+	return volume, mount
+}
+
+func TestAgentDaemonSet_EdgeBaseline(t *testing.T) {
+	build := func(b synapsev1alpha1.EdgeBaselineSpec) *appsv1.DaemonSet {
+		return buildAgentDaemonSet(nodeAgent(withBaseline(b)), "rh")
+	}
+
+	v, m := baselineVolumeOf(t, build(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}))
+	if v == nil || m == nil {
+		t.Fatalf("volume %v, mount %v, want both", v, m)
+	}
+	const wantDefault = "/var/lib/synapse-operator/agents/synapse-os/node-agent"
+	if v.HostPath == nil || v.HostPath.Path != wantDefault || v.HostPath.Type == nil || *v.HostPath.Type != corev1.HostPathDirectoryOrCreate {
+		t.Errorf("volume = %+v, want a DirectoryOrCreate hostPath at %s", v.VolumeSource, wantDefault)
+	}
+	if m.MountPath != "/var/lib/synapse-baseline" || m.ReadOnly || m.SubPath != "" {
+		t.Errorf("mount = %+v, want read-write at /var/lib/synapse-baseline, no subPath", m)
+	}
+
+	v, _ = baselineVolumeOf(t, build(synapsev1alpha1.EdgeBaselineSpec{Enabled: true, HostPath: "/var/lib/edge"}))
+	if v == nil || v.HostPath == nil || v.HostPath.Path != "/var/lib/edge" {
+		t.Errorf("an explicit hostPath gives %+v, want /var/lib/edge", v)
+	}
+
+	for name, d := range map[string]*appsv1.DaemonSet{
+		"off":   build(synapsev1alpha1.EdgeBaselineSpec{Enabled: false}),
+		"unset": buildAgentDaemonSet(nodeAgent(), "rh"),
+		"east-west without a baseline": buildAgentDaemonSet(nodeAgent(func(s *synapsev1alpha1.SynapseAgentSpec) {
+			s.EastWest = &synapsev1alpha1.AgentEastWestSpec{}
+		}), "rh"),
+	} {
+		if v, m := baselineVolumeOf(t, d); v != nil || m != nil {
+			t.Errorf("%s: edge-baseline volume %v, mount %v, want none", name, v, m)
+		}
+	}
+}
+
 func TestAgentDaemonSet_HostNetworkUnsetIsOn(t *testing.T) {
 	d := buildAgentDaemonSet(nodeAgent(), "rh")
 	pod := agentPodSpec(d)

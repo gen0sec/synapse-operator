@@ -112,6 +112,26 @@ func agentIdentityEnabled(spec *synapsev1alpha1.SynapseAgentSpec) bool {
 // agentEveDir is where a file EVE log lives in the pod.
 const agentEveDir = "/var/log/synapse-eve"
 
+// agentBaselineDir is where the edge baseline volume is mounted in the pod.
+const agentBaselineDir = "/var/lib/synapse-baseline"
+
+// agentBaselineVolume is the name of the edge baseline volume.
+const agentBaselineVolume = "edge-baseline"
+
+// agentBaseline is spec.eastWest.baseline, or nil when it is unset.
+func agentBaseline(spec *synapsev1alpha1.SynapseAgentSpec) *synapsev1alpha1.EdgeBaselineSpec {
+	if spec.EastWest == nil {
+		return nil
+	}
+	return spec.EastWest.Baseline
+}
+
+// agentBaselineOn is true when spec.eastWest.baseline.enabled is true.
+func agentBaselineOn(spec *synapsev1alpha1.SynapseAgentSpec) bool {
+	b := agentBaseline(spec)
+	return b != nil && b.Enabled
+}
+
 // eveLogFile is the value of logging.eve_log.file: Synapse's own names for
 // the two streams, or the file in the pod.
 func eveLogFile(eve *synapsev1alpha1.EveLogSpec) string {
@@ -170,6 +190,18 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 		if len(in.SnippetFiles) == 0 {
 			errs = append(errs, field.Invalid(specPath.Child("snippet", "flowByAxon"), "<keys>", "no snippet files were resolved"))
 		}
+	}
+
+	// Owned only while the struct is set: with spec.eastWest.baseline unset a
+	// raw east_west.baseline block is passed through.
+	if agentBaseline(spec) != nil {
+		const hint = "use spec.eastWest.baseline instead, or unset it"
+		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+			{"east_west.baseline.enabled", hint},
+			{"east_west.baseline.path", hint},
+			{"east_west.baseline.learning_secs", hint},
+			{"east_west.baseline.new_edge_ttl_secs", hint},
+		}, raw, specPath.Child("config"))...)
 	}
 
 	observer := agentObserverSettings(spec.Capture)
@@ -293,6 +325,20 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 		setConfig(cfg, "snippet.enabled", true)
 		setConfig(cfg, "snippet.flow_by_axon.files", paths)
 		setSnippetSettings(cfg, snippetSettings(spec.Snippet.SnippetSettings, nil, &spec.Snippet.FlowByAxon))
+	}
+	// With the struct set, enabled is always written: the agent's own
+	// default must not decide, and a raw block cannot turn it on.
+	if b := agentBaseline(spec); b != nil {
+		setConfig(cfg, "east_west.baseline.enabled", b.Enabled)
+		if b.Enabled {
+			setConfig(cfg, "east_west.baseline.path", agentBaselineDir+"/edge-baseline.bin")
+			if b.LearningSeconds != nil {
+				setConfig(cfg, "east_west.baseline.learning_secs", *b.LearningSeconds)
+			}
+			if b.NewEdgeTTLSeconds != nil {
+				setConfig(cfg, "east_west.baseline.new_edge_ttl_secs", *b.NewEdgeTTLSeconds)
+			}
+		}
 	}
 	// Defaults come last, so they see the merged raw config and every typed
 	// field. Only a feed the typed fields turn on gets any.
