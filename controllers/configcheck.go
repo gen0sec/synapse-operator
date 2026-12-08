@@ -84,6 +84,9 @@ type checkInput struct {
 	// of the same key is replaced unless it was made for that generation. 0
 	// means the Job of the key stands.
 	Recheck int64
+	// RetryNotRun has a verdict of NotRun checked again at checkNotRunRetry
+	// under IfPossible too, for a candidate that is held until it passes.
+	RetryNotRun bool
 
 	// Args are the arguments of the Synapse container.
 	Args []string
@@ -408,9 +411,10 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 			}
 		}
 	case checkNotRun:
-		// A Required check that gave no verdict is run again at the retry.
-		// The Job it reads is finished or timed out and would say the same.
-		if in.Policy == synapsev1alpha1.ConfigCheckRequired && c.now().Sub(live.CreationTimestamp.Time) >= checkNotRunRetry {
+		// A check that gave no verdict is run again at the retry when the
+		// policy or the input holds the candidate for it. The Job it reads
+		// is finished or timed out and would say the same.
+		if (in.Policy == synapsev1alpha1.ConfigCheckRequired || in.RetryNotRun) && c.now().Sub(live.CreationTimestamp.Time) >= checkNotRunRetry {
 			if err := c.remove(ctx, live); err != nil {
 				return checkResult{}, err
 			}
@@ -612,7 +616,7 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 	if prior != nil && prior.Hash == key {
 		switch {
 		case prior.Result == synapsev1alpha1.ConfigCheckPassed,
-			prior.Result == synapsev1alpha1.ConfigCheckNotRun && policy == synapsev1alpha1.ConfigCheckIfPossible:
+			prior.Result == synapsev1alpha1.ConfigCheckNotRun && policy == synapsev1alpha1.ConfigCheckIfPossible && !in.RetryNotRun:
 			return checkDecision{}, nil
 		case prior.Result == synapsev1alpha1.ConfigCheckFailed && prior.Generation != in.Generation:
 			// What the check reads outside the key may have changed with
@@ -654,6 +658,12 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 		d.Held, d.Reason, d.Message, d.Requeue = true, ReasonCheckImageNotPulled, res.Message, checkPendingRetry
 	case checkNotRun:
 		if policy == synapsev1alpha1.ConfigCheckIfPossible {
+			if in.RetryNotRun {
+				d.Requeue = checkNotRunRetry
+				if prior != nil && prior.Hash == key && prior.Result == synapsev1alpha1.ConfigCheckNotRun {
+					return d, nil
+				}
+			}
 			d.Record, d.Status = record(synapsev1alpha1.ConfigCheckNotRun)
 			d.Event = "the configuration was applied without a check: " + res.Message
 			return d, nil

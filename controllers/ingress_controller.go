@@ -654,6 +654,15 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		return false, matched, hosts, fmt.Errorf("read CA: %w", m.caErr)
 	}
 	yaml := renderUpstreamsV2(m)
+	pageBytes := m.pageBytes
+	if r.usesConfigMapOutput() && pageBytes > 0 && len(yaml)+m.caBytes+pageBytes > maxRoutesConfigMapBytes {
+		// The pages go before any CA: a page change must not change which
+		// upstreams are verified.
+		m.pages, m.pageBytes = nil, 0
+		yaml = renderUpstreamsV2(m)
+		r.emit(r.EventsOn, corev1.EventTypeWarning, "ResponsePagesTooLarge",
+			"the response pages (%d bytes) do not fit the routes ConfigMap, which holds %d bytes; Synapse serves its built-in pages", pageBytes, maxRoutesConfigMapBytes)
+	}
 	if r.usesConfigMapOutput() && len(yaml)+m.caBytes+m.pageBytes > maxRoutesConfigMapBytes {
 		var dropped bool
 		r.eventsInto(ps.drops, func() { dropped = r.dropLastCA(m, blocked) })
@@ -661,7 +670,11 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 			return false, 0, 0, errCADropped
 		}
 		mRenderErrTotal.Inc()
-		return false, matched, hosts, fmt.Errorf("RoutesTooLarge: the routes file is %d bytes, over the %d the routes ConfigMap may hold", len(yaml), maxRoutesConfigMapBytes)
+		msg := fmt.Sprintf("RoutesTooLarge: the routes file is %d bytes, over the %d the routes ConfigMap may hold", len(yaml), maxRoutesConfigMapBytes)
+		if pageBytes > 0 {
+			msg += fmt.Sprintf(" (%d bytes of response pages are not served)", pageBytes)
+		}
+		return false, matched, hosts, errors.New(msg)
 	}
 	var (
 		changed bool

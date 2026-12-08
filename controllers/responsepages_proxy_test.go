@@ -4,10 +4,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
@@ -59,6 +63,20 @@ func (e *proxyEnv) newCheckJob(known []batchv1.Job) batchv1.Job {
 	return fresh[0]
 }
 
+// rolledOut has the Deployment report a finished rollout, which envtest has
+// no controller to do.
+func (e *proxyEnv) rolledOut() {
+	e.t.Helper()
+	d := e.deployment()
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	changeStatus(e.t, e.k8s, d, func() {
+		d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: want, UpdatedReplicas: want, ReadyReplicas: want, AvailableReplicas: want}
+	})
+}
+
 // checkedPages takes a proxy with pages through a passing check.
 func (e *proxyEnv) checkedPages(html string) *synapsev1alpha1.SynapseProxy {
 	e.t.Helper()
@@ -69,6 +87,8 @@ func (e *proxyEnv) checkedPages(html string) *synapsev1alpha1.SynapseProxy {
 	job := e.onlyCheckJob()
 	e.reconcile(p) // the candidate, which the pod needs
 	e.ran(job, 0, "")
+	e.reconcile(p)
+	e.rolledOut()
 	e.reconcile(p)
 	return p
 }
@@ -183,6 +203,8 @@ func TestProxy_CheckOffAcceptsThePagesUnchecked(t *testing.T) {
 	p := e.proxy(withBlockPage, e.policy(synapsev1alpha1.ConfigCheckOff))
 	e.renderRoutes(p)
 	e.reconcile(p)
+	e.rolledOut()
+	e.reconcile(p)
 
 	if n := len(e.checkJobs()); n != 0 {
 		t.Errorf("%d check Jobs with the check off", n)
@@ -198,6 +220,8 @@ func TestProxy_WithoutACheckerThePagesAreAccepted(t *testing.T) {
 	p := e.proxy(withBlockPage)
 	e.renderRoutes(p)
 	e.reconcile(p)
+	e.rolledOut()
+	e.reconcile(p)
 	if got, _ := e.acceptedPage(); got != "<p>one</p>" {
 		t.Errorf("accepted copy is %q", got)
 	}
@@ -208,6 +232,8 @@ func TestProxy_AcceptedCopyBelongsToTheProxy(t *testing.T) {
 	e.setUserPage("<p>one</p>")
 	p := e.proxy(withBlockPage)
 	e.renderRoutes(p)
+	e.reconcile(p)
+	e.rolledOut()
 	e.reconcile(p)
 	var cm corev1.ConfigMap
 	if !e.get("edge-response-pages", &cm) {
@@ -296,5 +322,133 @@ func TestProxy_ResponsePagesDoNotRollThePods(t *testing.T) {
 		if v.ConfigMap != nil && v.ConfigMap.Name == "edge-response-pages" {
 			t.Error("the accepted copy is mounted")
 		}
+	}
+}
+
+func TestProxy_HeldPagesAreCheckedAgainAfterTheRetry(t *testing.T) {
+	e := newProxyEnv(t)
+	now := real
+	e.withChecker(func() time.Time { return now() })
+	e.setUserPage("<p>one</p>")
+	p := e.proxy(withBlockPage)
+	e.renderRoutes(p)
+	e.reconcile(p)
+	old := e.onlyCheckJob()
+	e.reconcile(p) // the candidate, which the pod needs
+	e.ran(old, 2, "usage: synapse")
+	e.reconcile(p)
+
+	res := e.reconcile(p)
+	if e.onlyCheckJob().UID != old.UID {
+		t.Fatal("the Job was replaced before the retry")
+	}
+	if res.RequeueAfter != checkNotRunRetry {
+		t.Errorf("requeue after %v, want %v", res.RequeueAfter, checkNotRunRetry)
+	}
+	if _, ok := e.acceptedPage(); ok {
+		t.Fatal("the set was accepted without a check")
+	}
+
+	now = func() time.Time { return time.Now().Add(checkNotRunRetry + time.Minute) }
+	e.reconcile(p)
+	job := e.onlyCheckJob()
+	if job.UID == old.UID {
+		t.Fatal("the held set was not checked again at the retry")
+	}
+	if err := e.k8s.Delete(e.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: old.Name + "-pod"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.k8s.Delete(e.ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: old.Name}}); client.IgnoreNotFound(err) != nil {
+		t.Fatal(err)
+	}
+	now = real
+	e.reconcile(p) // the new candidate, which the pod needs
+	e.ran(job, 0, "")
+	e.reconcile(p)
+	e.rolledOut()
+	e.reconcile(p)
+	if got, ok := e.acceptedPage(); !ok || got != "<p>one</p>" {
+		t.Errorf("accepted copy is %q, %v after the retry passed", got, ok)
+	}
+}
+
+func (e *proxyEnv) foreignAcceptedCopy() {
+	e.t.Helper()
+	e.create(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "edge-response-pages"},
+		Data:       map[string]string{"theirs": "yes"},
+	})
+}
+
+func TestProxy_ForeignConfigMapDoesNotBlockAProxyWithoutPages(t *testing.T) {
+	e := newProxyEnv(t)
+	e.foreignAcceptedCopy()
+	p := e.running()
+
+	if c := meta.FindStatusCondition(p.Status.Conditions, ConditionReady); c == nil || c.Reason == ReasonNameCollision {
+		t.Errorf("Ready = %+v, the ConfigMap in the way blocks a proxy with no pages", c)
+	}
+	e.deployment()
+	var cm corev1.ConfigMap
+	e.get("edge-response-pages", &cm)
+	if cm.Data["theirs"] != "yes" || len(cm.OwnerReferences) != 0 || len(cm.Data) != 1 {
+		t.Errorf("the ConfigMap in the way was changed: %+v", cm)
+	}
+}
+
+func TestProxy_ForeignConfigMapIsACollisionForPagesBeforeAnythingIsWritten(t *testing.T) {
+	e := newProxyEnv(t)
+	e.foreignAcceptedCopy()
+	e.setUserPage("<p>one</p>")
+	p := e.proxy(withBlockPage)
+	e.renderRoutes(p)
+	res := e.reconcile(p)
+
+	c := wantCondition(t, p, ConditionReady, metav1.ConditionFalse, ReasonNameCollision)
+	if !strings.Contains(c.Message, "ConfigMap") || !strings.Contains(c.Message, `"edge-response-pages"`) {
+		t.Errorf("message does not say what is in the way: %s", c.Message)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Error("no retry is scheduled")
+	}
+	var d appsv1.Deployment
+	if e.get("edge", &d) || len(e.configSecrets()) != 0 {
+		t.Error("the proxy's objects were written although the accepted copy's name is taken")
+	}
+	var cm corev1.ConfigMap
+	e.get("edge-response-pages", &cm)
+	if cm.Data["theirs"] != "yes" || len(cm.OwnerReferences) != 0 {
+		t.Errorf("the ConfigMap in the way was changed: %+v", cm)
+	}
+}
+
+func TestProxy_PagesWaitForTheRolloutOfTheCheckedImage(t *testing.T) {
+	e := newProxyEnv(t)
+	e.withChecker(real)
+	p := e.checkedPages("<p>one</p>")
+	known := e.checkJobs()
+
+	e.setUserPage("<p>two</p>")
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Image = "example.test/synapse:2.0.0" })
+	e.reconcile(p)
+	job := e.newCheckJob(known)
+	e.reconcile(p) // the candidate, which the pod needs
+	e.ran(job, 0, "")
+	res := e.reconcile(p)
+
+	if got := e.deployment().Spec.Template.Spec.Containers[0].Image; got != "example.test/synapse:2.0.0" {
+		t.Fatalf("the Deployment runs %s, the checked image was not rolled out", got)
+	}
+	if got, _ := e.acceptedPage(); got != "<p>one</p>" {
+		t.Errorf("accepted copy is %q before the rollout, want the previous set", got)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Error("no retry is scheduled while the rollout runs")
+	}
+
+	e.rolledOut()
+	e.reconcile(p)
+	if got, _ := e.acceptedPage(); got != "<p>two</p>" {
+		t.Errorf("accepted copy is %q after the rollout, want the new set", got)
 	}
 }

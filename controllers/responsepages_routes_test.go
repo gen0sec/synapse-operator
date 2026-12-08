@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -191,18 +192,73 @@ func TestRoutes_PagesCountTowardsTheConfigMapLimit(t *testing.T) {
 			"page.global.block.json": []byte(strings.Repeat("x", 100<<10)),
 		},
 	}
-	build := func(withPages bool) error {
+	build := func(withPages bool) (*SynapseRouteReconciler, *synapsev1alpha1.SynapseProxy, error) {
 		edge := proxyWithPages()
 		objs := append([]client.Object{edge, classFor("public", edge)}, padRoutes(padCount)...)
 		if withPages {
 			objs = append(objs, acceptedCopy(edge, big.acceptedData(), true))
 		}
-		return reconcileRoutes(t, newRouteReconciler(t, objs...), edge)
+		r := newRouteReconciler(t, objs...)
+		return r, edge, reconcileRoutes(t, r, edge)
 	}
-	if err := build(false); err != nil {
+	if _, _, err := build(false); err != nil {
 		t.Fatalf("the routes alone must fit: %v", err)
 	}
-	if err := build(true); err == nil || !strings.Contains(err.Error(), "RoutesTooLarge") {
-		t.Errorf("reconcile error is %v, want RoutesTooLarge", err)
+	r, edge, err := build(true)
+	if err != nil {
+		t.Fatalf("the routes must be written without the pages: %v", err)
+	}
+	cm := routesConfigMap(t, r, edge)
+	for k := range cm.Data {
+		if strings.HasPrefix(k, pageKeyPrefix) {
+			t.Errorf("page key %s was written although the pages do not fit", k)
+		}
+	}
+}
+
+func TestRoutes_PagesAreDroppedBeforeAnyCA(t *testing.T) {
+	edge := proxyWithPages()
+	objs := append([]client.Object{edge, classFor("public", edge)}, padRoutes(padCount)...)
+	bundles := map[string]string{}
+	for _, n := range []string{"a", "b"} {
+		ca := paddedCA(t, "big-"+n, 60*1024)
+		bundles[n] = ca
+		objs = append(objs,
+			httpsIngress(n, "web", n+".example.com", annPrefix+"upstream-tls-ca", "ca-"+n),
+			caSecret(n, "ca-"+n, ca))
+	}
+	pages := blockSet(strings.Repeat("x", 60<<10))
+	objs = append(objs, acceptedCopy(edge, pages.acceptedData(), true))
+	events := &objEvents{}
+	r := newRouteReconciler(t, objs...)
+	r.Recorder = events
+	mustReconcileRoutes(t, r, edge)
+
+	cm := routesConfigMap(t, r, edge)
+	if _, ok := cm.Data["page.global.block.html"]; ok {
+		t.Error("the page was written although the ConfigMap is full")
+	}
+	if got := caKeys(cm); len(got) != 2 {
+		t.Errorf("CA keys are %v, want both kept", got)
+	}
+	if got := events.reason("ResponsePagesTooLarge"); len(got) != 1 || !strings.HasPrefix(got[0], "synapse-os/edge ") {
+		t.Errorf("ResponsePagesTooLarge events: %v, want one on the proxy", got)
+	}
+	if got := events.reason("UpstreamCAUnusable"); len(got) != 0 {
+		t.Errorf("a CA was dropped: %v", got)
+	}
+}
+
+func TestRoutes_RoutesTooLargeSaysHowBigThePagesAre(t *testing.T) {
+	edge := proxyWithPages()
+	objs := append([]client.Object{edge, classFor("public", edge)}, padRoutes(1200)...)
+	pages := blockSet(strings.Repeat("x", 60<<10))
+	objs = append(objs, acceptedCopy(edge, pages.acceptedData(), true))
+	err := reconcileRoutes(t, newRouteReconciler(t, objs...), edge)
+	if err == nil || !strings.Contains(err.Error(), "RoutesTooLarge") {
+		t.Fatalf("reconcile error is %v, want RoutesTooLarge", err)
+	}
+	if want := fmt.Sprintf("%d bytes of response pages", pages.size()); !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not say %q", err, want)
 	}
 }

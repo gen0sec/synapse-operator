@@ -232,8 +232,16 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		buildProxyService(proxy),
 		buildProxyDeployment(proxy, secret.Name),
 	}
+	toCheck := objects
+	if pages != nil {
+		name := proxyResponsePagesName(proxy)
+		toCheck = append(slices.Clone(objects), &corev1.ConfigMap{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name},
+		})
+	}
 	// All of them, before any is written: half a proxy is worse than none.
-	for _, obj := range objects {
+	for _, obj := range toCheck {
 		if inTheWay, err := r.inTheWay(ctx, proxy, obj); err != nil {
 			return nil, err
 		} else if inTheWay != "" {
@@ -254,14 +262,11 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 	if held {
 		return o, nil
 	}
-	// A set is accepted only for the content the check passed. Taking the
-	// pages away needs no check.
-	if checked || pages == nil {
-		if message, err := r.acceptResponsePages(ctx, proxy, pages); err != nil {
+	// Taking the pages away needs no check and no rollout.
+	if pages == nil {
+		if collided, err := r.acceptOrCollide(ctx, proxy, o, nil); err != nil {
 			return nil, err
-		} else if message != "" {
-			o.notReady(ReasonNameCollision, message)
-			o.requeue = collisionRetry
+		} else if collided {
 			return o, nil
 		}
 	}
@@ -279,6 +284,20 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return nil, err
 	}
 	reason, message = rolloutState(&deploy)
+	// A set is accepted only for the content the check passed, and once the
+	// pods run the image that checked it: an older Synapse refuses a routes
+	// file that has response_pages.
+	if pages != nil && checked {
+		if reason != ReasonApplied {
+			if o.requeue == 0 || o.requeue > checkPendingRetry {
+				o.requeue = checkPendingRetry
+			}
+		} else if collided, err := r.acceptOrCollide(ctx, proxy, o, pages); err != nil {
+			return nil, err
+		} else if collided {
+			return o, nil
+		}
+	}
 	if reason == ReasonApplied {
 		o.ready = metav1.Condition{Type: ConditionReady, Status: metav1.ConditionTrue, Reason: reason, Message: message}
 	} else {
@@ -779,6 +798,17 @@ func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapse
 	return false, policy == synapsev1alpha1.ConfigCheckOff || (verdict != nil && verdict.Result == synapsev1alpha1.ConfigCheckPassed), nil
 }
 
+// acceptOrCollide accepts the set, or reports the object that is in the way.
+func (r *SynapseProxyReconciler) acceptOrCollide(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, set *responsePageSet) (collided bool, err error) {
+	message, err := r.acceptResponsePages(ctx, proxy, set)
+	if err != nil || message == "" {
+		return false, err
+	}
+	o.notReady(ReasonNameCollision, message)
+	o.requeue = collisionRetry
+	return true, nil
+}
+
 // acceptResponsePages writes the set that passed the check to the copy the
 // routes controller reads. A nil set empties a copy that exists. A non-empty
 // message says the name is taken by an object that is not the proxy's.
@@ -788,8 +818,15 @@ func (r *SynapseProxyReconciler) acceptResponsePages(ctx context.Context, proxy 
 	data := emptyResponsePagesData()
 	if set != nil {
 		data = set.acceptedData()
-	} else if err := r.Get(ctx, name, &corev1.ConfigMap{}); err != nil {
-		return "", client.IgnoreNotFound(err)
+	} else {
+		// With no pages the name is the user's to use.
+		var existing corev1.ConfigMap
+		if err := r.Get(ctx, name, &existing); err != nil {
+			return "", client.IgnoreNotFound(err)
+		}
+		if !metav1.IsControlledBy(&existing, proxy) {
+			return "", nil
+		}
 	}
 	var taken string
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
@@ -813,6 +850,7 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 	}
 	return checkInput{
 		Owner: p, Kind: "SynapseProxy", Image: p.Spec.Image, ConfigHash: hash, APIKey: apiKey, Policy: policy,
+		RetryNotRun:      pages != nil,
 		ImagePullSecrets: p.Spec.ImagePullSecrets, NodeSelector: p.Spec.NodeSelector,
 		Tolerations: p.Spec.Tolerations, Affinity: p.Spec.Affinity,
 		Args: []string{"--config", path.Join(proxyConfigDir, proxyConfigKey), "--check-config"},
