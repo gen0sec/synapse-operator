@@ -126,6 +126,15 @@ func agentBaseline(spec *synapsev1alpha1.SynapseAgentSpec) *synapsev1alpha1.Edge
 	return spec.EastWest.Baseline
 }
 
+// agentDetectionsEnabled is spec.eastWest.detections.enabled, or nil when it
+// is unset.
+func agentDetectionsEnabled(spec *synapsev1alpha1.SynapseAgentSpec) *bool {
+	if spec.EastWest == nil || spec.EastWest.Detections == nil {
+		return nil
+	}
+	return spec.EastWest.Detections.Enabled
+}
+
 // agentBaselineOn is true when spec.eastWest.baseline.enabled is true.
 func agentBaselineOn(spec *synapsev1alpha1.SynapseAgentSpec) bool {
 	b := agentBaseline(spec)
@@ -201,6 +210,13 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 			{"east_west.baseline.path", hint},
 			{"east_west.baseline.learning_secs", hint},
 			{"east_west.baseline.new_edge_ttl_secs", hint},
+		}, raw, specPath.Child("config"))...)
+	}
+
+	// Owned only while the field is set, like the baseline above.
+	if agentDetectionsEnabled(spec) != nil {
+		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+			{"east_west.detections.enabled", "use spec.eastWest.detections.enabled instead, or unset it"},
 		}, raw, specPath.Child("config"))...)
 	}
 
@@ -340,6 +356,9 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 			}
 		}
 	}
+	if d := agentDetectionsEnabled(spec); d != nil {
+		setConfig(cfg, "east_west.detections.enabled", *d)
+	}
 	// Defaults come last, so they see the merged raw config and every typed
 	// field. Only a feed the typed fields turn on gets any.
 	if agentIdentityEnabled(spec) {
@@ -415,6 +434,7 @@ func agentRestartHash(cfg map[string]any) string {
 	if fw, ok := cp["firewall"].(map[string]any); ok {
 		stripHotReloadIdsFields(idsSubtree(fw, "ids"))
 	}
+	stripHotDetections(cp)
 	body, err := yaml.Marshal(cp)
 	if err != nil {
 		// The same tree marshalled for the output, so this does not happen;
@@ -423,6 +443,24 @@ func agentRestartHash(cfg map[string]any) string {
 	}
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
+}
+
+// stripHotDetections removes east_west.detections.enabled, which Synapse
+// applies on a config reload. The maps it leaves empty go too, so a config
+// without the key hashes as one that never had it.
+func stripHotDetections(cfg map[string]any) {
+	ew, _ := cfg["east_west"].(map[string]any)
+	det, _ := ew["detections"].(map[string]any)
+	if det == nil {
+		return
+	}
+	delete(det, "enabled")
+	if len(det) == 0 {
+		delete(ew, "detections")
+	}
+	if len(ew) == 0 {
+		delete(cfg, "east_west")
+	}
 }
 
 func copyConfigTree(v any) any {
