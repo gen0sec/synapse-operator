@@ -150,6 +150,11 @@ func (d *DefaultHSTS) policy() (p hstsPolicy, dropped string) {
 type hstsClaim struct {
 	policy hstsPolicy
 	from   string
+	// obj is what from names, to tell it when it is displaced.
+	obj client.Object
+	// delegated: the claim is from a namespace that is not the host owner's,
+	// by way of GatewayHSTSDelegation. An owner's claim replaces it.
+	delegated bool
 }
 
 // resolveDefaultHSTS gives the model the proxy-wide hsts.
@@ -200,15 +205,20 @@ func (m *renderModel) hostSettingOwner(host string) (string, bool) {
 
 // hostSettingAllowed says whether obj may set `what` on host. Only the
 // owner namespace may, an HTTPRoute included: the namespace of its Gateway
-// is no proof of ownership. A refusal is told to obj once per host. Call it
-// only after a route of obj on host was programmed.
-func (r *IngressReconciler) hostSettingAllowed(m *renderModel, obj client.Object, host, what string) bool {
+// is no proof of ownership. With GatewayHSTSDelegation an HTTPRoute that
+// attached to host through a Gateway of the owner's namespace (gatewayNS) may
+// too. A refusal is told to obj once per host. Call it only after a route of
+// obj on host was programmed.
+func (r *IngressReconciler) hostSettingAllowed(m *renderModel, obj client.Object, host, what, gatewayNS string) (allowed, delegated bool) {
 	owner, ok := m.hostSettingOwner(host)
 	if !ok || owner == obj.GetNamespace() {
-		return true
+		return true, false
+	}
+	if r.GatewayHSTSDelegation && gatewayNS != "" && owner == gatewayNS {
+		return true, true
 	}
 	r.hostSettingConflict(m, obj, host, what, "belongs to namespace "+owner+", which had it first")
-	return false
+	return false, false
 }
 
 // hostSettingConflict tells obj, once per host and setting, that its `what`
@@ -227,29 +237,46 @@ func (r *IngressReconciler) hostSettingConflict(m *renderModel, obj client.Objec
 }
 
 // routeProgrammed is called when a route of obj on host was added. The first
-// to do so owns the host's settings; obj's own are then claimed.
-func (r *IngressReconciler) routeProgrammed(m *renderModel, obj client.Object, host string, a annSettings) {
+// to do so owns the host's settings; obj's own are then claimed. gatewayNS is
+// the namespace of the Gateway an HTTPRoute attached to host with, "" for an
+// Ingress.
+func (r *IngressReconciler) routeProgrammed(m *renderModel, obj client.Object, host string, a annSettings, gatewayNS string) {
 	m.noteHostOwner(host, obj.GetNamespace())
-	r.claimHSTS(m, obj, host, a)
+	r.claimHSTS(m, obj, host, a, gatewayNS)
 }
 
 // claimHSTS gives host the hsts policy of obj, if obj's namespace owns the
-// host. Within the owner namespace the first object to ask, in render order,
+// host or, with delegation, its Gateway's does. Within the owner namespace the first object to ask, in render order,
 // keeps the host; a later one with another policy is told.
-func (r *IngressReconciler) claimHSTS(m *renderModel, obj client.Object, host string, a annSettings) {
-	if a.hsts.policy == nil || !r.hostSettingAllowed(m, obj, host, "hsts annotations") {
+func (r *IngressReconciler) claimHSTS(m *renderModel, obj client.Object, host string, a annSettings, gatewayNS string) {
+	if a.hsts.policy == nil {
+		return
+	}
+	allowed, delegated := r.hostSettingAllowed(m, obj, host, "hsts annotations", gatewayNS)
+	if !allowed {
 		return
 	}
 	from := obj.GetNamespace() + "/" + obj.GetName()
+	claim := hstsClaim{policy: *a.hsts.policy, from: from, obj: obj, delegated: delegated}
 	have, ok := m.hostHSTS[host]
 	if !ok {
 		if m.hostHSTS == nil {
 			m.hostHSTS = map[string]hstsClaim{}
 		}
-		m.hostHSTS[host] = hstsClaim{policy: *a.hsts.policy, from: from}
+		m.hostHSTS[host] = claim
 		return
 	}
-	if have.from == from || have.policy == *a.hsts.policy {
+	// Delegation only fills a gap: the owner's own claim replaces a
+	// delegated one, which is told.
+	if have.delegated && !delegated {
+		m.hostHSTS[host] = claim
+		if have.from != from && have.policy != claim.policy {
+			r.hostSettingConflict(m, have.obj, host, "hsts annotations",
+				"already has an HSTS setting from the owner namespace, "+from)
+		}
+		return
+	}
+	if have.from == from || have.policy == claim.policy {
 		return
 	}
 	r.hostSettingConflict(m, obj, host, "hsts annotations",

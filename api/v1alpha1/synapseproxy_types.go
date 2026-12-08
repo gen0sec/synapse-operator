@@ -206,6 +206,16 @@ type SynapseProxySpec struct {
 	// +kubebuilder:validation:Enum=Namespace;None
 	HostOwnership string `json:"hostOwnership,omitempty"`
 
+	// GatewayHSTSDelegation lets an HTTPRoute attached to a Gateway of this
+	// proxy set the HSTS of a host that the Gateway's namespace owns, from
+	// any namespace the Gateway admits. Off, the default, only the owner
+	// namespace's own objects set a host's HSTS. On, every namespace that may
+	// attach a route to the Gateway can set, or turn off, the HSTS of that
+	// Gateway's hosts, which is a risk across tenants.
+	//
+	// +optional
+	GatewayHSTSDelegation bool `json:"gatewayHSTSDelegation,omitempty"`
+
 	// Config holds Synapse settings the fields above do not model, in the
 	// shape of Synapse's own configuration file. A key that a field above or
 	// the operator itself sets is refused, not overridden.

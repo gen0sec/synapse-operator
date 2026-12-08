@@ -50,8 +50,9 @@ func (r *IngressReconciler) settleProgrammed(ctx context.Context, m *renderModel
 		}
 		for _, host := range p.hosts() {
 			// The Gateway's namespace is not proof of ownership: only a route
-			// in the host owner's own namespace may set its HSTS.
-			r.routeProgrammed(m, rt, host, a)
+			// in the host owner's own namespace may set its HSTS, unless
+			// delegation lets the owner's Gateway stand for it.
+			r.routeProgrammed(m, rt, host, a, p.claimNS[host])
 		}
 	}
 }
