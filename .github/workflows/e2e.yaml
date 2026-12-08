@@ -35,7 +35,7 @@ jobs:
     # Longer than the test gives itself (test/e2e/run.sh), so that a run that
     # hangs is ended by the test, with its state printed, and not by this.
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-4
     steps:
       - uses: actions/checkout@v7
       - name: Setup Go
