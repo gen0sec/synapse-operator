@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"path"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -44,20 +44,43 @@ const (
 	checkUID = 65532
 )
 
-// checkInput is everything a check is built from.
+// checkInput is everything a check is built from. It is the same for every
+// workload; what differs is how its pod is made, which the workload says.
 type checkInput struct {
-	Proxy        *synapsev1alpha1.SynapseProxy
-	ConfigSecret string
-	ConfigHash   string
+	// Owner controls the Job and is the one the Job is looked up by. Kind is
+	// its kind.
+	Owner client.Object
+	Kind  string
+	Image string
+	// ConfigHash is what the check is valid for, besides the image.
+	ConfigHash string
 	// APIKey is only used to redact it from messages.
 	APIKey string
 	Policy synapsev1alpha1.ConfigCheckPolicy
+
+	ImagePullSecrets []corev1.LocalObjectReference
+	NodeSelector     map[string]string
+	Tolerations      []corev1.Toleration
+	Affinity         *corev1.Affinity
+
+	// Args are the arguments of the Synapse container.
+	Args []string
+	// Volumes and Mounts are what the pod mounts besides the companion.
+	Volumes []corev1.Volume
+	Mounts  []corev1.VolumeMount
+	// Companion builds the ConfigMap or Secret the pod also mounts, from the
+	// metadata of the Job it is named after. It is owned by the Job, so it
+	// goes with it.
+	Companion func(metav1.ObjectMeta) client.Object
+	// CompanionVolume and CompanionMountPath say where it is mounted.
+	CompanionVolume    string
+	CompanionMountPath string
 }
 
 // Key identifies a check. A check is valid for one image and one config.
 func (in checkInput) Key() string {
 	sum := sha256.New()
-	for _, part := range []string{in.Proxy.Spec.Image, in.ConfigHash} {
+	for _, part := range []string{in.Image, in.ConfigHash} {
 		fmt.Fprintf(sum, "%d:%s\n", len(part), part)
 	}
 	return hex.EncodeToString(sum.Sum(nil))
@@ -65,22 +88,20 @@ func (in checkInput) Key() string {
 
 func checkName(in checkInput) string {
 	suffix := "-chk-" + in.Key()[:8]
-	name := in.Proxy.Name
+	name := in.Owner.GetName()
 	if over := len(name) + len(suffix) - 63; over > 0 {
 		name = name[:len(name)-over]
 	}
 	return name + suffix
 }
 
-// buildCheckJob builds the Job and the ConfigMap that holds its stub routes
-// file. The check sees the workload's config and nothing else: no
-// certificates, no sticky key, no data directory.
-func buildCheckJob(in checkInput) (*batchv1.Job, *corev1.ConfigMap) {
-	p := in.Proxy
+// buildCheckJob builds the Job and the companion object that holds the files
+// the check reads. The check sees the workload's config and nothing else.
+func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 	name := checkName(in)
 	podLabels := map[string]string{
 		proxyPartLabel:                 proxyPartCheck,
-		checkForLabel:                  p.Name,
+		checkForLabel:                  in.Owner.GetName(),
 		"app.kubernetes.io/managed-by": "synapse-operator",
 	}
 	meta := func() metav1.ObjectMeta {
@@ -88,13 +109,21 @@ func buildCheckJob(in checkInput) (*batchv1.Job, *corev1.ConfigMap) {
 		for k, v := range podLabels {
 			labels[k] = v
 		}
-		return metav1.ObjectMeta{Namespace: p.Namespace, Name: name, Labels: labels}
+		return metav1.ObjectMeta{Namespace: in.Owner.GetNamespace(), Name: name, Labels: labels}
 	}
 
 	jobMeta := meta()
 	jobMeta.Annotations = map[string]string{checkKeyAnnotation: in.Key()}
 	jobMeta.OwnerReferences = []metav1.OwnerReference{
-		*metav1.NewControllerRef(p, synapsev1alpha1.GroupVersion.WithKind("SynapseProxy")),
+		*metav1.NewControllerRef(in.Owner, synapsev1alpha1.GroupVersion.WithKind(in.Kind)),
+	}
+	companion := in.Companion(meta())
+	var source corev1.VolumeSource
+	switch companion.(type) {
+	case *corev1.Secret:
+		source.Secret = &corev1.SecretVolumeSource{SecretName: name}
+	default:
+		source.ConfigMap = &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: name}}
 	}
 	job := &batchv1.Job{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"},
@@ -109,10 +138,10 @@ func buildCheckJob(in checkInput) (*batchv1.Job, *corev1.ConfigMap) {
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: kptr.To(false),
 					EnableServiceLinks:           kptr.To(false),
-					ImagePullSecrets:             p.Spec.ImagePullSecrets,
-					NodeSelector:                 p.Spec.NodeSelector,
-					Tolerations:                  p.Spec.Tolerations,
-					Affinity:                     p.Spec.Affinity,
+					ImagePullSecrets:             in.ImagePullSecrets,
+					NodeSelector:                 in.NodeSelector,
+					Tolerations:                  in.Tolerations,
+					Affinity:                     in.Affinity,
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsUser:      kptr.To(int64(checkUID)),
 						RunAsGroup:     kptr.To(int64(checkUID)),
@@ -121,8 +150,8 @@ func buildCheckJob(in checkInput) (*batchv1.Job, *corev1.ConfigMap) {
 					},
 					Containers: []corev1.Container{{
 						Name:  "synapse",
-						Image: p.Spec.Image,
-						Args:  []string{"--config", path.Join(proxyConfigDir, proxyConfigKey), "--check-config"},
+						Image: in.Image,
+						Args:  in.Args,
 						Env:   synapseEnv(),
 						SecurityContext: &corev1.SecurityContext{
 							Privileged:               kptr.To(false),
@@ -133,30 +162,16 @@ func buildCheckJob(in checkInput) (*batchv1.Job, *corev1.ConfigMap) {
 							SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 						},
 						TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-						VolumeMounts: []corev1.VolumeMount{
-							{Name: "config", MountPath: proxyConfigDir, ReadOnly: true},
-							{Name: "upstreams", MountPath: path.Dir(proxyUpstreamsFile), ReadOnly: true},
-						},
+						VolumeMounts: append(slices.Clone(in.Mounts),
+							corev1.VolumeMount{Name: in.CompanionVolume, MountPath: in.CompanionMountPath, ReadOnly: true}),
 					}},
-					Volumes: []corev1.Volume{
-						{Name: "config", VolumeSource: corev1.VolumeSource{
-							Secret: &corev1.SecretVolumeSource{SecretName: in.ConfigSecret},
-						}},
-						{Name: "upstreams", VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: name}},
-						}},
-					},
+					Volumes: append(slices.Clone(in.Volumes), corev1.Volume{Name: in.CompanionVolume, VolumeSource: source}),
 				},
 			},
 		},
 	}
 
-	stub := &corev1.ConfigMap{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-		ObjectMeta: meta(),
-		Data:       map[string]string{UpstreamsKey: renderUpstreamsV2(newRenderModel())},
-	}
-	return job, stub
+	return job, companion
 }
 
 type checkState int
@@ -273,7 +288,7 @@ type jobChecker struct {
 }
 
 func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, error) {
-	job, stub := buildCheckJob(in)
+	job, companion := buildCheckJob(in)
 	key := client.ObjectKeyFromObject(job)
 
 	if err := c.dropOlder(ctx, in, job.Name); err != nil {
@@ -292,8 +307,8 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 	switch {
 	case err != nil:
 		return checkResult{}, err
-	case !metav1.IsControlledBy(live, in.Proxy):
-		return checkResult{State: checkNotRun, Message: fmt.Sprintf("a Job named %s exists and the proxy does not control it", live.Name)}, nil
+	case !metav1.IsControlledBy(live, in.Owner):
+		return checkResult{State: checkNotRun, Message: fmt.Sprintf("a Job named %s exists and the %s does not control it", live.Name, strings.ToLower(in.Kind[len("Synapse"):]))}, nil
 	case live.Annotations[checkKeyAnnotation] != in.Key():
 		if err := c.remove(ctx, live); err != nil {
 			return checkResult{}, err
@@ -317,7 +332,7 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 	res := checkVerdict(live, own, c.now(), in.APIKey)
 	switch res.State {
 	case checkPending:
-		if err := c.ensureStub(ctx, live, stub); err != nil {
+		if err := c.ensureCompanion(ctx, live, companion); err != nil {
 			return checkResult{}, err
 		}
 	case checkImagePull:
@@ -380,33 +395,33 @@ func (c *jobChecker) recordPull(ctx context.Context, job *batchv1.Job, message s
 	return client.IgnoreNotFound(c.Client.Patch(ctx, job, client.MergeFrom(base)))
 }
 
-// ensureStub creates the routes file the pod waits for. It is owned by the
+// ensureCompanion creates the files the pod waits for. It is owned by the
 // Job, so it goes with it. It cannot exist before the Job, which owns it.
-func (c *jobChecker) ensureStub(ctx context.Context, job *batchv1.Job, stub *corev1.ConfigMap) error {
+func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, companion client.Object) error {
 	if job.UID == "" {
 		return nil
 	}
-	stub.OwnerReferences = []metav1.OwnerReference{{
+	companion.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: types.UID(job.UID),
 		Controller: kptr.To(true), BlockOwnerDeletion: kptr.To(true),
-	}}
-	if err := c.Client.Create(ctx, stub); err != nil && !apierrors.IsAlreadyExists(err) {
+	}})
+	if err := c.Client.Create(ctx, companion); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
 	return nil
 }
 
-// dropOlder deletes the checks of other keys of this proxy: a newer spec
+// dropOlder deletes the checks of other keys of this owner: a newer spec
 // replaces a pending check.
 func (c *jobChecker) dropOlder(ctx context.Context, in checkInput, keep string) error {
 	jobs := &batchv1.JobList{}
-	if err := c.Client.List(ctx, jobs, client.InNamespace(in.Proxy.Namespace),
-		client.MatchingLabels{proxyPartLabel: proxyPartCheck, checkForLabel: in.Proxy.Name}); err != nil {
+	if err := c.Client.List(ctx, jobs, client.InNamespace(in.Owner.GetNamespace()),
+		client.MatchingLabels{proxyPartLabel: proxyPartCheck, checkForLabel: in.Owner.GetName()}); err != nil {
 		return err
 	}
 	for i := range jobs.Items {
 		j := &jobs.Items[i]
-		if j.Name == keep || !metav1.IsControlledBy(j, in.Proxy) {
+		if j.Name == keep || !metav1.IsControlledBy(j, in.Owner) {
 			continue
 		}
 		if err := c.Client.Delete(ctx, j, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
@@ -421,4 +436,97 @@ func (c *jobChecker) now() time.Time {
 		return c.Now()
 	}
 	return time.Now()
+}
+
+const (
+	checkPendingRetry = 10 * time.Second
+	checkNotRunRetry  = 5 * time.Minute
+)
+
+// checkPolicy is the policy of a workload's spec, IfPossible when unset.
+func checkPolicy(spec *synapsev1alpha1.ConfigCheckSpec) synapsev1alpha1.ConfigCheckPolicy {
+	if spec != nil && spec.Policy != "" {
+		return spec.Policy
+	}
+	return synapsev1alpha1.ConfigCheckIfPossible
+}
+
+// checkDecision is what a workload's reconciler does with a check's result.
+// Both controllers read it the same way.
+type checkDecision struct {
+	// Held says the config does not go out.
+	Held bool
+	// Record says the status holds Status, which is nil to clear it.
+	Record bool
+	Status *synapsev1alpha1.ConfigCheckStatus
+	// Invalid says the spec is refused: ConfigValid is False and Message is
+	// the reason. Otherwise a non-empty Reason is a hold that is not the
+	// user's error, and ConfigValid is Unknown.
+	Invalid bool
+	Reason  string
+	Message string
+	Requeue time.Duration
+	// Event is a Warning to raise, when non-empty.
+	Event string
+}
+
+// Valid is the ConfigValid condition of a hold that is not an error.
+func (d checkDecision) Valid() metav1.Condition {
+	return metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: d.Reason, Message: d.Message}
+}
+
+// decideCheck runs the check for in, unless the status already holds its
+// verdict. valid is the ConfigValid condition now stored, which keeps the
+// message of an earlier refusal.
+func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *synapsev1alpha1.ConfigCheckStatus, valid *metav1.Condition) (checkDecision, error) {
+	policy := in.Policy
+	if policy == synapsev1alpha1.ConfigCheckOff {
+		return checkDecision{Record: true}, nil
+	}
+	key := in.Key()
+
+	// A finished verdict stands for its key, even once its Job is gone.
+	if prior != nil && prior.Hash == key {
+		switch {
+		case prior.Result == synapsev1alpha1.ConfigCheckPassed,
+			prior.Result == synapsev1alpha1.ConfigCheckNotRun && policy == synapsev1alpha1.ConfigCheckIfPossible:
+			return checkDecision{}, nil
+		case prior.Result == synapsev1alpha1.ConfigCheckFailed:
+			msg := "synapse --check-config refused the configuration"
+			if valid != nil && valid.Reason == ReasonCheckConfigFailed {
+				msg = valid.Message
+			}
+			return checkDecision{Held: true, Invalid: true, Message: msg}, nil
+		}
+	}
+
+	res, err := checker.Check(ctx, in)
+	if err != nil {
+		return checkDecision{}, err
+	}
+	record := func(result synapsev1alpha1.ConfigCheckResult) (bool, *synapsev1alpha1.ConfigCheckStatus) {
+		return true, &synapsev1alpha1.ConfigCheckStatus{Hash: key, Result: result}
+	}
+	var d checkDecision
+	switch res.State {
+	case checkPassed:
+		d.Record, d.Status = record(synapsev1alpha1.ConfigCheckPassed)
+	case checkFailed:
+		d.Record, d.Status = record(synapsev1alpha1.ConfigCheckFailed)
+		d.Held, d.Invalid, d.Message = true, true, res.Message
+	case checkImagePull:
+		d.Held, d.Reason, d.Message, d.Requeue = true, ReasonCheckImageNotPulled, res.Message, checkPendingRetry
+	case checkNotRun:
+		if policy == synapsev1alpha1.ConfigCheckIfPossible {
+			d.Record, d.Status = record(synapsev1alpha1.ConfigCheckNotRun)
+			d.Event = "the configuration was applied without a check: " + res.Message
+			return d, nil
+		}
+		d.Held, d.Reason, d.Requeue = true, ReasonCheckConfigNotRun, checkNotRunRetry
+		d.Message = "the configuration could not be checked, and policy Required holds it: " + res.Message
+	default:
+		d.Held, d.Reason, d.Requeue = true, ReasonCheckPending, checkPendingRetry
+		d.Message = "waiting for synapse --check-config"
+	}
+	return d, nil
 }

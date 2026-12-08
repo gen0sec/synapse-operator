@@ -340,7 +340,6 @@ func main() {
 		}
 	}
 
-	var jobsMissing string
 	if proxyController {
 		// Before the manager: one that cannot read SynapseProxy resources
 		// would wait for them forever and start nothing.
@@ -352,26 +351,6 @@ func main() {
 		if err := controllers.CheckProxyAccess(context.Background(), cl, watchedNamespace); err != nil {
 			setupLog.Error(err, "--proxy-controller cannot run")
 			os.Exit(1)
-		}
-		// A cache of Jobs the operator may not list stops the manager, so
-		// without the rule there is no cache and configurations go
-		// unchecked.
-		jobsMissing, err = controllers.CheckJobAccess(context.Background(), cl, watchedNamespace)
-		if err != nil {
-			setupLog.Error(err, "--proxy-controller cannot run")
-			os.Exit(1)
-		}
-		if jobsMissing == "" {
-			// The check Jobs are the only Jobs the operator cares about: a
-			// cache of every Job in the cluster would be a cost for nothing.
-			if mgrOptions.Cache.ByObject == nil {
-				mgrOptions.Cache.ByObject = map[client.Object]cache.ByObject{}
-			}
-			if _, set := mgrOptions.Cache.ByObject[&batchv1.Job{}]; !set {
-				mgrOptions.Cache.ByObject[&batchv1.Job{}] = cache.ByObject{
-					Label: labels.SelectorFromSet(labels.Set{"synapse.gen0sec.com/part": "check"}),
-				}
-			}
 		}
 	}
 
@@ -385,6 +364,35 @@ func main() {
 		if err := controllers.CheckAgentAccess(context.Background(), cl, watchedNamespace); err != nil {
 			setupLog.Error(err, "--agent-controller cannot run")
 			os.Exit(1)
+		}
+	}
+
+	// Both controllers run the configuration check as Jobs. A cache of Jobs
+	// the operator may not list stops the manager, so without the rule there
+	// is no cache and configurations go unchecked.
+	var jobsMissing string
+	if proxyController || agentController {
+		cl, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+		if err != nil {
+			setupLog.Error(err, "configuration check: client")
+			os.Exit(1)
+		}
+		jobsMissing, err = controllers.CheckJobAccess(context.Background(), cl, watchedNamespace)
+		if err != nil {
+			setupLog.Error(err, "configuration check: access")
+			os.Exit(1)
+		}
+		if jobsMissing == "" {
+			// The check Jobs are the only Jobs the operator cares about: a
+			// cache of every Job in the cluster would be a cost for nothing.
+			if mgrOptions.Cache.ByObject == nil {
+				mgrOptions.Cache.ByObject = map[client.Object]cache.ByObject{}
+			}
+			if _, set := mgrOptions.Cache.ByObject[&batchv1.Job{}]; !set {
+				mgrOptions.Cache.ByObject[&batchv1.Job{}] = cache.ByObject{
+					Label: labels.SelectorFromSet(labels.Set{"synapse.gen0sec.com/part": "check"}),
+				}
+			}
 		}
 	}
 

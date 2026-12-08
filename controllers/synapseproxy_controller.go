@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -688,91 +689,52 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return b.Complete(r)
 }
 
-const (
-	checkPendingRetry = 10 * time.Second
-	checkNotRunRetry  = 5 * time.Minute
-)
-
 // checkConfig has Synapse check the candidate configuration. It reports
 // whether the config is held back: the outcome then says why, and the
 // running Deployment stays as it is.
 func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, hash, secretName, apiKey string) (bool, error) {
-	policy := synapsev1alpha1.ConfigCheckIfPossible
-	if proxy.Spec.ConfigCheck != nil && proxy.Spec.ConfigCheck.Policy != "" {
-		policy = proxy.Spec.ConfigCheck.Policy
-	}
 	if r.Checker == nil {
 		return false, nil
 	}
-	if policy == synapsev1alpha1.ConfigCheckOff {
-		o.recordCheck, o.configCheck = true, nil
-		return false, nil
-	}
-
-	in := checkInput{Proxy: proxy, ConfigSecret: secretName, ConfigHash: hash, APIKey: apiKey, Policy: policy}
-	key := in.Key()
-	hold := func() { o.configHash = "" }
-
-	// A finished verdict stands for its key, even once its Job is gone.
-	if st := proxy.Status.ConfigCheck; st != nil && st.Hash == key {
-		switch {
-		case st.Result == synapsev1alpha1.ConfigCheckPassed,
-			st.Result == synapsev1alpha1.ConfigCheckNotRun && policy == synapsev1alpha1.ConfigCheckIfPossible:
-			return false, nil
-		case st.Result == synapsev1alpha1.ConfigCheckFailed:
-			msg := "synapse --check-config refused the configuration"
-			if c := meta.FindStatusCondition(proxy.Status.Conditions, ConditionConfigValid); c != nil && c.Reason == ReasonCheckConfigFailed {
-				msg = c.Message
-			}
-			o.invalid(ReasonCheckConfigFailed, msg)
-			hold()
-			return true, nil
-		}
-	}
-
-	res, err := r.Checker.Check(ctx, in)
+	policy := checkPolicy(proxy.Spec.ConfigCheck)
+	d, err := decideCheck(ctx, r.Checker, proxyCheckInput(proxy, secretName, hash, apiKey, policy), proxy.Status.ConfigCheck,
+		meta.FindStatusCondition(proxy.Status.Conditions, ConditionConfigValid))
 	if err != nil {
 		return false, err
 	}
-	record := func(result synapsev1alpha1.ConfigCheckResult) {
-		o.recordCheck = true
-		o.configCheck = &synapsev1alpha1.ConfigCheckStatus{Hash: key, Result: result}
+	o.recordCheck, o.configCheck = d.Record, d.Status
+	if d.Invalid {
+		o.invalid(ReasonCheckConfigFailed, d.Message)
+	} else if d.Reason != "" {
+		o.configValid = d.Valid()
+		o.notReady(d.Reason, d.Message)
 	}
-	switch res.State {
-	case checkPassed:
-		record(synapsev1alpha1.ConfigCheckPassed)
-		return false, nil
-	case checkFailed:
-		record(synapsev1alpha1.ConfigCheckFailed)
-		o.invalid(ReasonCheckConfigFailed, res.Message)
-		hold()
-		return true, nil
-	case checkImagePull:
-		o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: ReasonCheckImageNotPulled, Message: res.Message}
-		o.notReady(ReasonCheckImageNotPulled, res.Message)
-		o.requeue = checkPendingRetry
-		hold()
-		return true, nil
-	case checkNotRun:
-		if policy == synapsev1alpha1.ConfigCheckIfPossible {
-			record(synapsev1alpha1.ConfigCheckNotRun)
-			if r.Recorder != nil {
-				r.Recorder.Event(proxy, corev1.EventTypeWarning, ReasonCheckConfigNotRun,
-					"the configuration was applied without a check: "+res.Message)
-			}
-			return false, nil
-		}
-		msg := "the configuration could not be checked, and policy Required holds it: " + res.Message
-		o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: ReasonCheckConfigNotRun, Message: msg}
-		o.notReady(ReasonCheckConfigNotRun, msg)
-		o.requeue = checkNotRunRetry
-		hold()
-		return true, nil
+	o.requeue = d.Requeue
+	if d.Event != "" && r.Recorder != nil {
+		r.Recorder.Event(proxy, corev1.EventTypeWarning, ReasonCheckConfigNotRun, d.Event)
 	}
-	msg := "waiting for synapse --check-config"
-	o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: ReasonCheckPending, Message: msg}
-	o.notReady(ReasonCheckPending, msg)
-	o.requeue = checkPendingRetry
-	hold()
-	return true, nil
+	if d.Held {
+		o.configHash = ""
+	}
+	return d.Held, nil
+}
+
+// proxyCheckInput is what checks the proxy's candidate config. The check sees
+// that config and a stub routes file: no certificates, no sticky key, no
+// data directory.
+func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey string, policy synapsev1alpha1.ConfigCheckPolicy) checkInput {
+	return checkInput{
+		Owner: p, Kind: "SynapseProxy", Image: p.Spec.Image, ConfigHash: hash, APIKey: apiKey, Policy: policy,
+		ImagePullSecrets: p.Spec.ImagePullSecrets, NodeSelector: p.Spec.NodeSelector,
+		Tolerations: p.Spec.Tolerations, Affinity: p.Spec.Affinity,
+		Args: []string{"--config", path.Join(proxyConfigDir, proxyConfigKey), "--check-config"},
+		Volumes: []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: secretName},
+		}}},
+		Mounts: []corev1.VolumeMount{{Name: "config", MountPath: proxyConfigDir, ReadOnly: true}},
+		Companion: func(m metav1.ObjectMeta) client.Object {
+			return &corev1.ConfigMap{ObjectMeta: m, Data: map[string]string{UpstreamsKey: renderUpstreamsV2(newRenderModel())}}
+		},
+		CompanionVolume: "upstreams", CompanionMountPath: path.Dir(proxyUpstreamsFile),
+	}
 }

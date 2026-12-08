@@ -503,7 +503,7 @@ func TestProxy_NoRuleForJobsStillApplies(t *testing.T) {
 		p := e.running()
 		first := e.configSecretName()
 		events := e.withChecker(real)
-		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t)}
+		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t), Install: proxyInstall}
 
 		e.debug(p, "debug")
 		e.reconcile(p)
@@ -523,7 +523,7 @@ func TestProxy_NoRuleForJobsStillApplies(t *testing.T) {
 		p := e.running(e.policy(synapsev1alpha1.ConfigCheckRequired))
 		first := e.configSecretName()
 		e.withChecker(real)
-		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t)}
+		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t), Install: proxyInstall}
 
 		e.debug(p, "debug")
 		res := e.reconcile(p)

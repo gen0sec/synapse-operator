@@ -77,7 +77,7 @@ func newProxyReconciler(mgr ctrl.Manager, jobsMissing string) *SynapseProxyRecon
 		Checker:    &jobChecker{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()},
 	}
 	if jobsMissing != "" {
-		r.Checker = noJobsChecker{Missing: jobsMissing}
+		r.Checker = noJobsChecker{Missing: jobsMissing, Install: proxyInstall}
 		r.NoJobs = true
 	}
 	return r
@@ -109,11 +109,15 @@ func CheckProxyAccess(ctx context.Context, c client.Reader, namespace string) er
 // noJobsChecker stands in for the Job checker when the operator may not use
 // Jobs. It runs nothing: the policy decides what a configuration that was not
 // checked does.
-type noJobsChecker struct{ Missing string }
+type noJobsChecker struct {
+	// Missing is the verbs on Jobs the operator is refused, and Install is
+	// where the role that grants them is.
+	Missing, Install string
+}
 
 func (c noJobsChecker) Check(context.Context, checkInput) (checkResult, error) {
 	return checkResult{State: checkNotRun, Message: fmt.Sprintf(
-		"the operator is not allowed to %s jobs, so nothing runs the check; the role that allows it is in %s, then restart the operator", c.Missing, proxyInstall)}, nil
+		"the operator is not allowed to %s jobs, so nothing runs the check; the role that allows it is in %s, then restart the operator", c.Missing, c.Install)}, nil
 }
 
 // CheckJobAccess names the verbs on Jobs (list, watch, create, delete, patch)
