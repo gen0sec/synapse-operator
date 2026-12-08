@@ -132,6 +132,46 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 				a.Spec.Logging = eveLogging(v1alpha1.EveLogSpec{Enabled: true, Output: "file", HostPath: "/var/log/" + strings.Repeat("a", 200)})
 			},
 			"hostPath"},
+		{"a baseline learningSeconds below 3600",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: true, LearningSeconds: ptr.To(int64(3599))})
+			},
+			"learningSeconds"},
+		{"a baseline newEdgeTTLSeconds below 60",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: true, NewEdgeTTLSeconds: ptr.To(int64(59))})
+			},
+			"newEdgeTTLSeconds"},
+		{"a baseline newEdgeTTLSeconds above 604800",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: true, NewEdgeTTLSeconds: ptr.To(int64(604801))})
+			},
+			"newEdgeTTLSeconds"},
+		{"a baseline hostPath outside /var/lib",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: true, HostPath: "/etc/x"})
+			},
+			"hostPath must be an absolute path under /var/lib/"},
+		{"a baseline hostPath of /var/lib itself",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: true, HostPath: "/var/lib"})
+			},
+			"hostPath must be an absolute path under /var/lib/"},
+		{"a baseline hostPath with a .. segment",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: true, HostPath: "/var/lib/a/../b"})
+			},
+			"hostPath must be an absolute path under /var/lib/"},
+		{"a baseline hostPath longer than 200 characters",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: true, HostPath: "/var/lib/" + strings.Repeat("a", 200)})
+			},
+			"hostPath"},
+		{"a baseline hostPath with the baseline disabled",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{Enabled: false, HostPath: "/var/lib/x"})
+			},
+			"hostPath is only for an enabled baseline"},
 		{"an unknown os",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.OS = "freebsd" },
 			"spec.os"},
@@ -259,22 +299,34 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetOf("snips", "a.lua", "a.lua") },
 			"Duplicate value"},
 		{"a negative snippet deadline",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.DeadlineMs = ptr.To(int64(-1)) }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.DeadlineMs = ptr.To(int64(-1)) })
+			},
 			"spec.snippet.deadlineMs"},
 		{"a negative reload debounce",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.ReloadDebounceMs = ptr.To(int64(-1)) }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.ReloadDebounceMs = ptr.To(int64(-1)) })
+			},
 			"spec.snippet.reloadDebounceMs"},
 		{"a zero memory limit",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.MemoryLimitMB = ptr.To(int64(0)) }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.MemoryLimitMB = ptr.To(int64(0)) })
+			},
 			"spec.snippet.memoryLimitMB"},
 		{"a negative breaker threshold",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.BreakerThreshold = ptr.To(int32(-1)) }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.BreakerThreshold = ptr.To(int32(-1)) })
+			},
 			"spec.snippet.breakerThreshold"},
 		{"a zero instruction limit",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.InstructionLimit = ptr.To(int64(0)) }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.InstructionLimit = ptr.To(int64(0)) })
+			},
 			"spec.snippet.flowByAxon.instructionLimit"},
 		{"a negative phase deadline",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.DeadlineMs = ptr.To(int64(-1)) }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.DeadlineMs = ptr.To(int64(-1)) })
+			},
 			"spec.snippet.flowByAxon.deadlineMs"},
 		{"a shared dict with no name",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("", 1)) },
@@ -289,16 +341,24 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 0)) },
 			"spec.snippet.sharedDicts[0].entries"},
 		{"a memory limit above the cap",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.MemoryLimitMB = ptr.To(int64(4097)) }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.MemoryLimitMB = ptr.To(int64(4097)) })
+			},
 			"spec.snippet.memoryLimitMB"},
 		{"a shared dict above the entries cap",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 10000001)) },
 			"spec.snippet.sharedDicts[0].entries"},
 		{"an empty filter expression",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.Filters = map[string]v1alpha1.FilterExpression{"x": ""} }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.Filters = map[string]v1alpha1.FilterExpression{"x": ""} })
+			},
 			"spec.snippet.flowByAxon.filters"},
 		{"a filter expression of 4097 characters",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) { sn.FlowByAxon.Filters = map[string]v1alpha1.FilterExpression{"x": v1alpha1.FilterExpression(strings.Repeat("a", 4097))} }) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(func(sn *v1alpha1.AgentSnippet) {
+					sn.FlowByAxon.Filters = map[string]v1alpha1.FilterExpression{"x": v1alpha1.FilterExpression(strings.Repeat("a", 4097))}
+				})
+			},
 			"spec.snippet.flowByAxon.filters"},
 		{"65 filters",
 			func(a *v1alpha1.SynapseAgent) {
@@ -310,7 +370,9 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 			},
 			"spec.snippet.flowByAxon.filters"},
 		{"two shared dicts of one name",
-			func(a *v1alpha1.SynapseAgent) { a.Spec.Snippet = snippetWith(sharedDict("seen", 1), sharedDict("seen", 2)) },
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.Snippet = snippetWith(sharedDict("seen", 1), sharedDict("seen", 2))
+			},
 			"Duplicate value"},
 		{"a config that is not an object",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Config = &runtime.RawExtension{Raw: []byte(`"mode: agent"`)} },
@@ -338,6 +400,10 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 			}
 		})
 	}
+}
+
+func baselineSpec(b v1alpha1.EdgeBaselineSpec) *v1alpha1.AgentEastWestSpec {
+	return &v1alpha1.AgentEastWestSpec{Baseline: &b}
 }
 
 func eveLogging(e v1alpha1.EveLogSpec) *v1alpha1.AgentLoggingSpec {
@@ -464,6 +530,12 @@ func TestSynapseAgent_FullSpecIsAccepted(t *testing.T) {
 		HostPath:   "/var/log/a/b",
 		EventTypes: []string{"alert", "stats"},
 	}}
+	a.Spec.EastWest = baselineSpec(v1alpha1.EdgeBaselineSpec{
+		Enabled:           true,
+		LearningSeconds:   ptr.To(int64(3600)),
+		NewEdgeTTLSeconds: ptr.To(int64(604800)),
+		HostPath:          "/var/lib/a/b",
+	})
 	a.Spec.Platform = &v1alpha1.AgentPlatformSpec{
 		APIKeySecretRef: &v1alpha1.SecretKeyReference{Name: "synapse-credentials", Key: "API_KEY"},
 		Identity:        &v1alpha1.AgentIdentitySpec{Enabled: ptr.To(true), Cluster: "prod-eu"},
@@ -489,6 +561,10 @@ func TestSynapseAgent_FullSpecIsAccepted(t *testing.T) {
 	}
 	if eve := a.Spec.Logging.Eve; eve == nil || !eve.Enabled || eve.Output != "file" || eve.HostPath != "/var/log/a/b" || len(eve.EventTypes) != 2 {
 		t.Errorf("logging.eve = %+v, want it kept", eve)
+	}
+	if b := a.Spec.EastWest; b == nil || b.Baseline == nil || !b.Baseline.Enabled || b.Baseline.HostPath != "/var/lib/a/b" ||
+		*b.Baseline.LearningSeconds != 3600 || *b.Baseline.NewEdgeTTLSeconds != 604800 {
+		t.Errorf("eastWest = %+v, want it kept", b)
 	}
 	if a.Spec.IDS == nil || len(a.Spec.IDS.HomeNet) != 2 || len(a.Spec.IDS.Rules) != 2 {
 		t.Errorf("ids = %+v, want it kept", a.Spec.IDS)
