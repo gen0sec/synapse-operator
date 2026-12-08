@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -188,4 +190,38 @@ func resolveResponsePages(ctx context.Context, configMaps client.Reader, proxy *
 		set.Pages = append(set.Pages, def)
 	}
 	return set, "", "", nil
+}
+
+// writeResponsePages writes the `response_pages` block: a page that has a
+// template names its files, and a CSP is said under `csp` by page.
+func writeResponsePages(b *strings.Builder, s *responsePageSet) {
+	fmt.Fprintf(b, "response_pages:\n  dir: %q\n", path.Dir(proxyUpstreamsFile))
+	for _, p := range s.Pages {
+		var files []string
+		for _, f := range []struct{ key, name string }{{"html", p.HTML}, {"json", p.JSON}, {"text", p.Text}} {
+			if f.name != "" {
+				files = append(files, fmt.Sprintf("%s: %q", f.key, f.name))
+			}
+		}
+		if len(files) > 0 {
+			fmt.Fprintf(b, "  %s: { %s }\n", p.Name, strings.Join(files, ", "))
+		}
+	}
+	wrote := false
+	for _, p := range s.Pages {
+		var v string
+		switch {
+		case p.DisableCSP:
+			v = "false"
+		case p.CSP != "":
+			v = fmt.Sprintf("%q", p.CSP)
+		default:
+			continue
+		}
+		if !wrote {
+			b.WriteString("  csp:\n")
+			wrote = true
+		}
+		fmt.Fprintf(b, "    %s: %s\n", p.Name, v)
+	}
 }
