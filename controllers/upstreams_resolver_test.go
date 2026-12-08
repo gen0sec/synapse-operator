@@ -68,6 +68,26 @@ upstreams:
 	}
 }
 
+func TestResolveYAML_IPv6ClusterIP_Bracketed(t *testing.T) {
+	r := resolverWithServices(t, svc("services", "auth-api", "fd00::a"))
+
+	in := `provider: file
+upstreams:
+  api.gen0sec.com:
+    paths:
+      /v1/authcheck:
+        servers:
+          - auth-api.services.svc.cluster.local:80
+`
+	out, _, err := r.resolveYAML(context.Background(), "synapse-os", in)
+	if err != nil {
+		t.Fatalf("resolveYAML: %v", err)
+	}
+	if !strings.Contains(out, "[fd00::a]:80") {
+		t.Errorf("expected a bracketed IPv6 address; got:\n%s", out)
+	}
+}
+
 func TestResolveYAML_MissingService_PassedThrough(t *testing.T) {
 	r := resolverWithServices(t) // no services in the fake client
 	in := `upstreams:
