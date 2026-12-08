@@ -369,7 +369,17 @@ func (s *agentStory) run() bool {
 		s.t.Fatal(err)
 	}
 	played := false
-	return s.wait("the delete waits for the node, then the agent goes", func() string {
+	return s.wait("the delete stops the agent, waits for the node, then the agent goes", func() string {
+		var ds appsv1.DaemonSet
+		if err := s.k8s.Get(s.ctx, key("edge"), &ds); err == nil {
+			return "the agent's DaemonSet is still there"
+		} else if !apierrors.IsNotFound(err) {
+			return err.Error()
+		}
+		// No garbage collector here: the agent's pod goes when its DaemonSet has.
+		if err := s.k8s.Delete(s.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: "edge-pod"}}, client.GracePeriodSeconds(0)); client.IgnoreNotFound(err) != nil {
+			return err.Error()
+		}
 		var jobs batchv1.JobList
 		if err := s.k8s.List(s.ctx, &jobs, client.InNamespace(s.ns), client.MatchingLabels{proxyPartLabel: proxyPartCleanup}); err != nil {
 			return err.Error()

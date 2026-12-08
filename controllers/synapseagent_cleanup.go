@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -17,6 +18,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
@@ -35,13 +37,17 @@ const (
 	// cleanupForLabel names the agent a cleanup Job belongs to. It is not
 	// agentLabel: the DaemonSet selects on that one.
 	cleanupForLabel = "synapse.gen0sec.com/cleanup-for"
+	// agentCleanupNodesAnnotation holds the nodes the agent ran on when it was
+	// deleted, comma-separated. The pods are gone by the time the Jobs run.
+	agentCleanupNodesAnnotation = "synapse.gen0sec.com/cleanup-nodes"
 
 	ReasonBaselineRemoved            = "BaselineRemoved"
 	ReasonBaselineCleanupSkipped     = "BaselineCleanupSkipped"
 	ReasonBaselineCleanupUnavailable = "BaselineCleanupUnavailable"
 
-	cleanupDefaultTimeout = 300 * time.Second
-	cleanupPoll           = 5 * time.Second
+	cleanupDefaultTimeout       = 300 * time.Second
+	cleanupJobTTL         int32 = 3600
+	cleanupPoll                 = 5 * time.Second
 	// cleanupMount is where the pod mounts the node directory, and its working
 	// directory: what it removes is a relative path under it.
 	cleanupMount = "/baseline"
@@ -133,50 +139,112 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 	}
 
 	reader := r.liveReader()
+	timeout := agentCleanupTimeout(&agent.Spec)
+	deadline := agent.DeletionTimestamp.Add(timeout)
+	left := deadline.Sub(r.now())
+	var nodes []string
+
+	skip := func(why string) (ctrl.Result, error) {
+		var notDone []string
+		for _, node := range nodes {
+			notDone = append(notDone, node+" ("+why+")")
+		}
+		msg := "the baseline file was not removed: " + why
+		if len(notDone) > 0 {
+			msg = "the baseline file was not removed from: " + strings.Join(notDone, ", ")
+		}
+		r.event(agent, corev1.EventTypeWarning, ReasonBaselineCleanupSkipped, msg)
+		return r.release(ctx, agent)
+	}
+	// fail bounds every error path by the deadline. What retrying cannot
+	// cure releases the agent at once.
+	fail := func(err error) (ctrl.Result, error) {
+		if apierrors.IsForbidden(err) || apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+			return skip("refused: " + err.Error())
+		}
+		if left <= 0 {
+			return skip(fmt.Sprintf("no answer in %d seconds: %v", int(timeout.Seconds()), err))
+		}
+		log.FromContext(ctx).Error(err, "baseline cleanup will be retried")
+		return ctrl.Result{RequeueAfter: min(cleanupPoll, max(left, time.Second))}, nil
+	}
+
+	// The nodes are recorded before anything stops, because the agent's pods
+	// are gone by the time the Jobs run.
+	if recorded, ok := agent.Annotations[agentCleanupNodesAnnotation]; ok {
+		if recorded != "" {
+			nodes = strings.Split(recorded, ",")
+		}
+	} else {
+		var pods corev1.PodList
+		if err := reader.List(ctx, &pods, client.InNamespace(agent.Namespace), client.MatchingLabels(agentSelector(agent))); err != nil {
+			return fail(err)
+		}
+		seen := map[string]bool{}
+		for i := range pods.Items {
+			if node := pods.Items[i].Spec.NodeName; node != "" && !seen[node] {
+				seen[node] = true
+				nodes = append(nodes, node)
+			}
+		}
+		slices.Sort(nodes)
+		base := agent.DeepCopy()
+		if agent.Annotations == nil {
+			agent.Annotations = map[string]string{}
+		}
+		agent.Annotations[agentCleanupNodesAnnotation] = strings.Join(nodes, ",")
+		if err := r.Patch(ctx, agent, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			if apierrors.IsNotFound(err) {
+				return ctrl.Result{}, nil
+			}
+			return fail(err)
+		}
+	}
+	if len(nodes) == 0 {
+		return r.release(ctx, agent)
+	}
+
+	// An agent pod writes the file again as it stops, and every 300 seconds
+	// while it runs. The Jobs wait until none is left.
+	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace, Name: agent.Name}}
+	if err := r.Delete(ctx, ds, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+		return fail(err)
+	}
+	var standing corev1.PodList
+	if err := reader.List(ctx, &standing, client.InNamespace(agent.Namespace), client.MatchingLabels(agentSelector(agent))); err != nil {
+		return fail(err)
+	}
+	if len(standing.Items) > 0 {
+		if left > 0 {
+			return ctrl.Result{RequeueAfter: min(cleanupPoll, max(left, time.Second))}, nil
+		}
+		return skip(fmt.Sprintf("an agent pod was still running after %d seconds", int(timeout.Seconds())))
+	}
+
 	var jobs batchv1.JobList
 	if err := reader.List(ctx, &jobs, client.InNamespace(agent.Namespace),
 		client.MatchingLabels{proxyPartLabel: proxyPartCleanup, cleanupForLabel: agent.Name}); err != nil {
-		return ctrl.Result{}, err
+		return fail(err)
 	}
-	var pods corev1.PodList
-	if err := reader.List(ctx, &pods, client.InNamespace(agent.Namespace), client.MatchingLabels(agentSelector(agent))); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// A node that has a Job stays in the set when its agent pod is gone.
 	byNode := map[string]*batchv1.Job{}
 	for i := range jobs.Items {
 		byNode[jobs.Items[i].Spec.Template.Spec.NodeName] = &jobs.Items[i]
 	}
-	for i := range pods.Items {
-		if node := pods.Items[i].Spec.NodeName; node != "" {
-			if _, ok := byNode[node]; !ok {
-				byNode[node] = nil
-			}
-		}
-	}
-	nodes := make([]string, 0, len(byNode))
-	for node := range byNode {
-		nodes = append(nodes, node)
-	}
-	slices.Sort(nodes)
 
-	timeout := agentCleanupTimeout(&agent.Spec)
-	deadline := agent.DeletionTimestamp.Add(timeout)
 	var pending, failed []string
 	for _, node := range nodes {
 		job := byNode[node]
 		if job == nil {
 			job = buildCleanupJob(agent, node, r.cleanupImage())
 			if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
-				return ctrl.Result{}, err
+				return fail(err)
 			}
 			pending = append(pending, node)
 			continue
 		}
 		var jobPods corev1.PodList
 		if err := reader.List(ctx, &jobPods, client.InNamespace(agent.Namespace), client.MatchingLabels{jobNameLabel: job.Name}); err != nil {
-			return ctrl.Result{}, err
+			return fail(err)
 		}
 		switch cleanupVerdict(job, jobPods.Items) {
 		case cleanupRemoved:
@@ -187,7 +255,6 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 		}
 	}
 
-	left := deadline.Sub(r.now())
 	if len(pending) > 0 && left > 0 {
 		return ctrl.Result{RequeueAfter: min(cleanupPoll, max(left, time.Second))}, nil
 	}
@@ -202,8 +269,19 @@ func (r *SynapseAgentReconciler) finalize(ctx context.Context, agent *synapsev1a
 	if len(notDone) > 0 {
 		r.event(agent, corev1.EventTypeWarning, ReasonBaselineCleanupSkipped,
 			"the baseline file was not removed from: "+strings.Join(notDone, ", "))
-	} else if len(nodes) > 0 {
+	} else {
 		r.event(agent, corev1.EventTypeNormal, ReasonBaselineRemoved, fmt.Sprintf("removed the baseline file on %d node(s)", len(nodes)))
+	}
+	// The Jobs are not the agent's children, so nothing else removes them
+	// before their TTL.
+	for i := range jobs.Items {
+		_ = r.Delete(ctx, &jobs.Items[i], client.PropagationPolicy(metav1.DeletePropagationBackground))
+	}
+	for _, node := range nodes {
+		if byNode[node] == nil {
+			_ = r.Delete(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace, Name: cleanupJobName(agent.Name, node)}},
+				client.PropagationPolicy(metav1.DeletePropagationBackground))
+		}
 	}
 	return r.release(ctx, agent)
 }
@@ -281,13 +359,13 @@ func buildCleanupJob(agent *synapsev1alpha1.SynapseAgent, node, image string) *b
 			Namespace: agent.Namespace,
 			Name:      cleanupJobName(agent.Name, node),
 			Labels:    labels,
-			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(agent, synapsev1alpha1.GroupVersion.WithKind("SynapseAgent")),
-			},
 		},
 		Spec: batchv1.JobSpec{
-			BackoffLimit:          kptr.To(int32(0)),
-			ActiveDeadlineSeconds: kptr.To(timeout),
+			BackoffLimit: kptr.To(int32(0)),
+			// Not owned by the agent: a foreground delete would take the Job
+			// before it ran.
+			TTLSecondsAfterFinished: kptr.To(cleanupJobTTL),
+			ActiveDeadlineSeconds:   kptr.To(timeout),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
 				Spec: corev1.PodSpec{

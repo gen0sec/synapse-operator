@@ -1,17 +1,24 @@
 package controllers
 
 import (
+	"context"
+	"errors"
+	"path"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	kptr "k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
@@ -48,6 +55,29 @@ func (e *agentEnv) agentPod(name, node string) {
 		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: name, Labels: agentSelector(&synapsev1alpha1.SynapseAgent{ObjectMeta: metav1.ObjectMeta{Name: e.name}})},
 		Spec:       corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "synapse", Image: "example.test/synapse:1.0.0"}}},
 	})
+}
+
+// podsGo plays the garbage collector: the agent's pods are gone.
+func (e *agentEnv) podsGo() {
+	e.t.Helper()
+	var pods corev1.PodList
+	if err := e.k8s.List(e.ctx, &pods, client.InNamespace(e.ns), client.MatchingLabels{agentLabel: e.name}); err != nil {
+		e.t.Fatal(err)
+	}
+	for i := range pods.Items {
+		if err := e.k8s.Delete(e.ctx, &pods.Items[i], client.GracePeriodSeconds(0)); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// deleteAndLetPodsGo is a delete whose pods go after the first pass.
+func (e *agentEnv) deleteAndLetPodsGo(a *synapsev1alpha1.SynapseAgent) ctrl.Result {
+	e.t.Helper()
+	e.deleteAgent(a)
+	e.reconcile(nil)
+	e.podsGo()
+	return e.reconcile(nil)
 }
 
 func (e *agentEnv) cleanupJobs() []batchv1.Job {
@@ -137,8 +167,7 @@ func TestAgentCleanup_OnePodPerNodeHardened(t *testing.T) {
 	e.agentPod("agent-a", "node-a")
 	e.agentPod("agent-b", "node-b")
 	e.agentPod("agent-c", "node-a")
-	e.deleteAgent(a)
-	res := e.reconcile(nil)
+	res := e.deleteAndLetPodsGo(a)
 	if res.RequeueAfter <= 0 {
 		t.Error("the delete is not polled while the nodes work")
 	}
@@ -154,8 +183,11 @@ func TestAgentCleanup_OnePodPerNodeHardened(t *testing.T) {
 	for _, job := range jobs {
 		pod := job.Spec.Template.Spec
 		nodes = append(nodes, pod.NodeName)
-		if !metav1.IsControlledBy(&job, a) {
-			t.Errorf("Job %s is not controlled by the agent", job.Name)
+		if len(job.OwnerReferences) != 0 {
+			t.Errorf("Job %s is owned by %+v: a foreground delete of the agent would remove it before it ran", job.Name, job.OwnerReferences)
+		}
+		if job.Spec.TTLSecondsAfterFinished == nil {
+			t.Errorf("Job %s has no TTL: nothing removes it when the operator does not", job.Name)
 		}
 		if _, ok := job.Spec.Template.Labels[agentLabel]; ok {
 			t.Error("the cleanup pod carries the agent's selector label")
@@ -229,8 +261,7 @@ func TestAgentCleanup_PathIsTheDefaultOrTheValidatedHostPath(t *testing.T) {
 			e := newCleanupEnv(t)
 			a := e.running(withAPIKey, baselineOpts(true, true, tc.hostPath))
 			e.agentPod("agent-a", "node-a")
-			e.deleteAgent(a)
-			e.reconcile(nil)
+			e.deleteAndLetPodsGo(a)
 			jobs := e.cleanupJobs()
 			if len(jobs) != 1 {
 				t.Fatalf("%d Jobs", len(jobs))
@@ -253,21 +284,37 @@ func TestAgentCleanup_PathIsTheDefaultOrTheValidatedHostPath(t *testing.T) {
 	}
 }
 
-// The path of the default and the path of the DaemonSet's mount are one.
+// What the cleanup pod removes is what the DaemonSet's pods write: the
+// directory the Job mounts, joined with its argument, is the directory the
+// DaemonSet mounts.
 func TestAgentCleanup_DefaultDirIsWhatTheDaemonSetMounts(t *testing.T) {
-	e := newCleanupEnv(t)
-	a := e.running(withAPIKey, withCleanup)
-	var mounted string
-	for _, v := range e.daemonSet().Spec.Template.Spec.Volumes {
-		if v.Name == agentBaselineVolume {
-			mounted = v.HostPath.Path
-		}
-	}
-	if want := agentBaselineHostDir(a); mounted != want {
-		t.Errorf("the DaemonSet mounts %q, the cleanup works on %q", mounted, want)
-	}
-	if !strings.HasPrefix(mounted, agentBaselineRoot+"/") {
-		t.Errorf("default dir %q is not under %s", mounted, agentBaselineRoot)
+	for name, hostPath := range map[string]string{"default": "", "custom path": "/var/lib/edge/baseline"} {
+		t.Run(name, func(t *testing.T) {
+			e := newCleanupEnv(t)
+			a := e.running(withAPIKey, baselineOpts(true, true, hostPath))
+			var mounted string
+			for _, v := range e.daemonSet().Spec.Template.Spec.Volumes {
+				if v.Name == agentBaselineVolume {
+					mounted = v.HostPath.Path
+				}
+			}
+			e.agentPod("agent-a", "node-a")
+			e.deleteAndLetPodsGo(a)
+			jobs := e.cleanupJobs()
+			if len(jobs) != 1 {
+				t.Fatalf("%d Jobs", len(jobs))
+			}
+			pod := jobs[0].Spec.Template.Spec
+			removes := path.Join(pod.Volumes[0].HostPath.Path, pod.Containers[0].Args[2])
+			if hostPath == "" {
+				// The agent's own directory goes.
+				if removes != mounted {
+					t.Errorf("the DaemonSet mounts %q, the cleanup removes %q", mounted, removes)
+				}
+			} else if want := path.Join(mounted, "edge-baseline.bin"); removes != want {
+				t.Errorf("the DaemonSet writes %q, the cleanup removes %q", want, removes)
+			}
+		})
 	}
 }
 
@@ -276,8 +323,7 @@ func TestAgentCleanup_FinalizerGoesWhenEveryNodeIsDone(t *testing.T) {
 	a := e.running(withAPIKey, withCleanup)
 	e.agentPod("agent-a", "node-a")
 	e.agentPod("agent-b", "node-b")
-	e.deleteAgent(a)
-	e.reconcile(nil)
+	e.deleteAndLetPodsGo(a)
 	jobs := e.cleanupJobs()
 	if len(jobs) != 2 {
 		t.Fatalf("%d cleanup Jobs, want 2", len(jobs))
@@ -295,6 +341,9 @@ func TestAgentCleanup_FinalizerGoesWhenEveryNodeIsDone(t *testing.T) {
 	if ev := e.events(); !strings.Contains(ev, ReasonBaselineRemoved) || strings.Contains(ev, "Warning") {
 		t.Errorf("events:\n%s", ev)
 	}
+	if n := len(e.cleanupJobs()); n != 0 {
+		t.Errorf("%d cleanup Jobs left after the verdict", n)
+	}
 }
 
 func TestAgentCleanup_ADeadNodeIsSkippedAfterTheTimeout(t *testing.T) {
@@ -304,8 +353,7 @@ func TestAgentCleanup_ADeadNodeIsSkippedAfterTheTimeout(t *testing.T) {
 	})
 	e.agentPod("agent-a", "node-alive")
 	e.agentPod("agent-b", "node-dead")
-	e.deleteAgent(a)
-	e.reconcile(nil)
+	e.deleteAndLetPodsGo(a)
 	for _, job := range e.cleanupJobs() {
 		if job.Spec.Template.Spec.NodeName == "node-alive" {
 			e.kubelet(&job, 0)
@@ -338,8 +386,7 @@ func TestAgentCleanup_AFailedRemovalIsReportedAndDoesNotHold(t *testing.T) {
 	e := newCleanupEnv(t)
 	a := e.running(withAPIKey, withCleanup)
 	e.agentPod("agent-a", "node-a")
-	e.deleteAgent(a)
-	e.reconcile(nil)
+	e.deleteAndLetPodsGo(a)
 	jobs := e.cleanupJobs()
 	e.kubelet(&jobs[0], 1)
 	e.reconcile(nil)
@@ -394,5 +441,149 @@ func TestAgentCleanup_WithoutJobsThereIsNoFinalizerToBeginWith(t *testing.T) {
 	}
 	if ev := e.events(); !strings.Contains(ev, "Warning "+ReasonBaselineCleanupUnavailable) {
 		t.Errorf("no warning that the file will stay:\n%s", ev)
+	}
+}
+
+func (e *agentEnv) daemonSetGone() bool {
+	e.t.Helper()
+	return !e.get(e.name, &appsv1.DaemonSet{})
+}
+
+// The agent's pods write the file again as they stop. No Job runs while one
+// stands, and the nodes are remembered once they are gone.
+func TestAgentCleanup_NoJobWhileAnAgentPodStands(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	e.agentPod("agent-a", "node-a")
+	e.agentPod("agent-b", "node-b")
+	e.deleteAgent(a)
+	res := e.reconcile(nil)
+	if res.RequeueAfter <= 0 {
+		t.Error("the delete is not polled while the pods stop")
+	}
+	if !e.daemonSetGone() {
+		t.Error("the DaemonSet is not deleted: its pods keep writing the file")
+	}
+	if n := len(e.cleanupJobs()); n != 0 {
+		t.Fatalf("%d Jobs while agent pods stand", n)
+	}
+	var held synapsev1alpha1.SynapseAgent
+	if err := e.k8s.Get(e.ctx, e.key(), &held); err != nil {
+		t.Fatal(err)
+	}
+	if got := held.Annotations[agentCleanupNodesAnnotation]; got != "node-a,node-b" {
+		t.Errorf("recorded nodes = %q, want node-a,node-b", got)
+	}
+	e.reconcile(nil)
+	if n := len(e.cleanupJobs()); n != 0 {
+		t.Fatalf("%d Jobs on the second pass, pods still stand", n)
+	}
+
+	e.podsGo()
+	e.reconcile(nil)
+	var nodes []string
+	for _, job := range e.cleanupJobs() {
+		nodes = append(nodes, job.Spec.Template.Spec.NodeName)
+	}
+	slices.Sort(nodes)
+	if !slices.Equal(nodes, []string{"node-a", "node-b"}) {
+		t.Errorf("Jobs for %v once the pods are gone, want the recorded nodes", nodes)
+	}
+}
+
+func TestAgentCleanup_PodsThatNeverStopAreSkippedAfterTheTimeout(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup, func(s *synapsev1alpha1.SynapseAgentSpec) {
+		s.EastWest.Baseline.CleanupTimeoutSeconds = kptr.To(int64(60))
+	})
+	e.agentPod("agent-a", "node-a")
+	e.deleteAgent(a)
+	e.reconcile(nil)
+	e.events()
+	now := time.Now().Add(61 * time.Second)
+	e.agents.Now = func() time.Time { return now }
+	e.reconcile(nil)
+	if !e.gone() {
+		t.Fatal("the delete hangs on a pod that does not stop")
+	}
+	if ev := e.events(); !strings.Contains(ev, "Warning "+ReasonBaselineCleanupSkipped) || !strings.Contains(ev, "node-a") {
+		t.Errorf("events:\n%s", ev)
+	}
+	if n := len(e.cleanupJobs()); n != 0 {
+		t.Errorf("%d Jobs made beside a running agent pod", n)
+	}
+}
+
+// failJobs makes every Job create fail with err; everything else is real.
+func (e *agentEnv) failJobs(f interceptor.Funcs) client.Client {
+	e.t.Helper()
+	wc, err := client.NewWithWatch(apiServer(e.t), client.Options{Scheme: proxyTestScheme(e.t)})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return interceptor.NewClient(wc, f)
+}
+
+func failingJobs(err error) interceptor.Funcs {
+	return interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if _, ok := obj.(*batchv1.Job); ok {
+			return err
+		}
+		return c.Create(ctx, obj, opts...)
+	}}
+}
+
+func TestAgentCleanup_AJobThatIsRefusedDoesNotHoldTheDelete(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	e.agentPod("agent-a", "node-a")
+	e.agents.Client = e.failJobs(failingJobs(
+		apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "x", errors.New("no"))))
+	e.deleteAndLetPodsGo(a)
+	if !e.gone() {
+		t.Fatal("a refused Job holds the delete: retrying cannot help")
+	}
+	if ev := e.events(); !strings.Contains(ev, "Warning "+ReasonBaselineCleanupSkipped) || !strings.Contains(ev, "node-a") {
+		t.Errorf("events:\n%s", ev)
+	}
+}
+
+func TestAgentCleanup_AFailingCreateIsBoundedByTheTimeout(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	e.agentPod("agent-a", "node-a")
+	e.agents.Client = e.failJobs(failingJobs(apierrors.NewInternalError(errors.New("boom"))))
+	res := e.deleteAndLetPodsGo(a)
+	if e.gone() {
+		t.Fatal("released at once on an error that may pass")
+	}
+	if res.RequeueAfter <= 0 {
+		t.Error("an error that may pass is not retried")
+	}
+	e.events()
+	now := time.Now().Add(301 * time.Second)
+	e.agents.Now = func() time.Time { return now }
+	e.reconcile(nil)
+	if !e.gone() {
+		t.Fatal("the delete hangs on an error that does not pass")
+	}
+	if ev := e.events(); !strings.Contains(ev, "Warning "+ReasonBaselineCleanupSkipped) || !strings.Contains(ev, "node-a") {
+		t.Errorf("events:\n%s", ev)
+	}
+}
+
+func TestAgentCleanup_ATerminatingNamespaceDoesNotHoldTheDelete(t *testing.T) {
+	e := newCleanupEnv(t)
+	a := e.running(withAPIKey, withCleanup)
+	e.agentPod("agent-a", "node-a")
+	if err := e.k8s.Delete(e.ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: e.ns}}); err != nil {
+		t.Fatal(err)
+	}
+	e.deleteAndLetPodsGo(a)
+	if !e.gone() {
+		t.Fatal("the namespace's own delete is held by the agent")
+	}
+	if ev := e.events(); !strings.Contains(ev, "Warning "+ReasonBaselineCleanupSkipped) {
+		t.Errorf("events:\n%s", ev)
 	}
 }
