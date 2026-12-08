@@ -702,6 +702,29 @@ func TestBackendAddr_ResolvesClusterIP_PortByName(t *testing.T) {
 	}
 }
 
+func TestBackendAddr_BracketsAnIPv6ClusterIP(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		svc  *corev1.Service
+		port networkingv1.ServiceBackendPort
+		want string
+	}{
+		{"port by number", svcWithIP("default", "whoami", "fd00::a", 80, ""), networkingv1.ServiceBackendPort{Number: 80}, "[fd00::a]:80"},
+		{"port by name", svcWithIP("default", "whoami", "fd00::a", 8080, "http"), networkingv1.ServiceBackendPort{Name: "http"}, "[fd00::a]:8080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(tc.svc).Build()
+			r := &IngressReconciler{Client: c, ClusterDomain: "cluster.local", ResolveBackendClusterIPs: true}
+			addr, ok := r.backendAddr(context.Background(), "default", networkingv1.IngressBackend{
+				Service: &networkingv1.IngressServiceBackend{Name: "whoami", Port: tc.port},
+			})
+			if !ok || addr != tc.want {
+				t.Fatalf("got %q ok=%v (want %s)", addr, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestBackendAddr_HeadlessService_FallsBackToFQDN(t *testing.T) {
 	svc := svcWithIP("default", "whoami", corev1.ClusterIPNone, 80, "")
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(svc).Build()
