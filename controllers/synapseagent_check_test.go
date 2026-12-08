@@ -107,6 +107,7 @@ func TestAgent_RefusedCheckKeepsTheSecretAndTheDaemonSet(t *testing.T) {
 	e.level(a, "debug")
 	e.reconcile(a)
 	job := e.onlyCheckJob()
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(job, 1, "warning: rules missing\nerror: logging: unknown field\n")
 	e.reconcile(a)
 
@@ -156,6 +157,7 @@ func TestAgent_PassedCheckRollsThePods(t *testing.T) {
 	if got := e.daemonSet().Spec.Template.Annotations[agentRestartHashAnnotation]; got != before {
 		t.Fatal("the pods were given the config before the check had a verdict")
 	}
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(e.onlyCheckJob(), 0, "")
 	e.reconcile(a)
 
@@ -244,6 +246,7 @@ func TestAgent_HotChangeIsHeldWhileTheCheckIsRefused(t *testing.T) {
 
 	e.level(a, "debug")
 	e.reconcile(a)
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(e.onlyCheckJob(), 1, "error: nope\n")
 	e.reconcile(a)
 	secret, ds := e.configSecret(), e.daemonSet()
@@ -258,6 +261,7 @@ func TestAgent_HotChangeIsHeldWhileTheCheckIsRefused(t *testing.T) {
 	}
 	job := e.onlyCheckJob()
 	e.dropPods()
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(job, 1, "error: nope\n")
 	e.reconcile(a)
 	if e.configSecret().ResourceVersion != secret.ResourceVersion || e.daemonSet().ResourceVersion != ds.ResourceVersion {
@@ -545,6 +549,7 @@ func TestAgent_RefusalWithAnUnmirroredVolumeIsNotRun(t *testing.T) {
 
 		e.level(a, "debug")
 		e.reconcile(a)
+		e.reconcile(a) // the candidate, which the pod needs
 		e.ran(e.onlyCheckJob(), 1, "error: cannot open /mnt/scratch/key\n")
 		e.reconcile(a)
 
@@ -573,6 +578,7 @@ func TestAgent_RefusalWithAnUnmirroredVolumeIsNotRun(t *testing.T) {
 
 		e.level(a, "debug")
 		e.reconcile(a)
+		e.reconcile(a) // the candidate, which the pod needs
 		e.ran(e.onlyCheckJob(), 1, "error: nope\n")
 		res := e.reconcile(a)
 
@@ -594,6 +600,7 @@ func TestAgent_RefusalWithAnUnmirroredVolumeIsNotRun(t *testing.T) {
 
 		e.level(a, "debug")
 		e.reconcile(a)
+		e.reconcile(a) // the candidate, which the pod needs
 		e.ran(e.onlyCheckJob(), 0, "")
 		e.reconcile(a)
 
@@ -609,6 +616,7 @@ func TestAgent_RefusalWithAnUnmirroredVolumeIsNotRun(t *testing.T) {
 
 		e.level(a, "debug")
 		e.reconcile(a)
+		e.reconcile(a) // the candidate, which the pod needs
 		e.ran(e.onlyCheckJob(), 1, "error: nope\n")
 		e.reconcile(a)
 
@@ -632,6 +640,7 @@ func TestAgent_FixingTheMountIsChecked(t *testing.T) {
 	e.level(a, "debug")
 	e.reconcile(a)
 	first := e.onlyCheckJob()
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(first, 1, "error: rules: no such file\n")
 	e.reconcile(a)
 	wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionFalse, ReasonCheckConfigFailed)
@@ -647,6 +656,7 @@ func TestAgent_FixingTheMountIsChecked(t *testing.T) {
 	if second.Name == "" {
 		t.Fatal("fixing the mount started no new check")
 	}
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(second, 0, "")
 	e.reconcile(a)
 
@@ -713,6 +723,7 @@ func TestAgent_RefusalIsCheckedAgainWhenTheSpecChanges(t *testing.T) {
 	e.level(a, "debug")
 	e.reconcile(a)
 	first := e.onlyCheckJob()
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(first, 1, "error: nope\n")
 	e.reconcile(a)
 	st := a.Status.ConfigCheck
@@ -733,6 +744,7 @@ func TestAgent_RefusalIsCheckedAgainWhenTheSpecChanges(t *testing.T) {
 		t.Fatal("a spec change after a refusal was not checked again")
 	}
 	e.dropPods()
+	e.reconcile(a) // the candidate, which the pod needs
 	e.ran(again, 0, "")
 	e.reconcile(a)
 
@@ -830,4 +842,124 @@ func TestAgent_CandidateOfAnotherOwnerIsNotUsed(t *testing.T) {
 			t.Error("a Secret that is not a candidate was changed or deleted")
 		}
 	})
+}
+
+// A hot field is outside the key: the Job of the first generation is reused
+// for the second. A refusal that Job gave is about the data it was made
+// with, not about the generation the agent is at now.
+func TestAgent_VerdictIsStampedWithTheGenerationItSaw(t *testing.T) {
+	e := newAgentEnv(t)
+	a := e.running(withHomeNet("192.0.2.0/24"))
+	e.withChecker(real)
+
+	e.level(a, "debug")
+	e.reconcile(a)
+	job := e.onlyCheckJob()
+	e.reconcile(a) // the candidate, built from this generation
+	seen := a.Generation
+
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.IDS.HomeNet = []string{"10.0.0.0/8"} })
+	e.reconcile(a)
+	if a.Generation == seen {
+		t.Fatal("the edit did not change the generation")
+	}
+	if got := e.onlyCheckJob(); got.UID != job.UID {
+		t.Fatal("a hot edit replaced the Job")
+	}
+
+	e.ran(job, 1, "error: bad home net\n")
+	e.reconcile(a)
+	if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckFailed || st.Generation != seen {
+		t.Fatalf("status.configCheck is %+v, want a refusal at generation %d", st, seen)
+	}
+
+	e.reconcile(a)
+	again := e.onlyCheckJob()
+	if again.UID == job.UID {
+		t.Fatal("the refusal of an older generation was not checked again")
+	}
+	e.reconcile(a) // its candidate
+	e.dropPods()
+	e.ran(again, 0, "")
+	e.reconcile(a)
+	if !strings.Contains(e.config(), "10.0.0.0/8") {
+		t.Error("the fixed config was not released")
+	}
+	if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckPassed || st.Generation != a.Generation {
+		t.Errorf("status.configCheck is %+v at generation %d", st, a.Generation)
+	}
+}
+
+// The retry of a Required check makes a Job of the same name. Its pod must
+// not give a verdict on the candidate of the Job it replaced.
+func TestAgent_RetryDoesNotReadTheOldCandidate(t *testing.T) {
+	e := newAgentEnv(t)
+	a := e.running(withHomeNet("10.0.0.0/8"), e.checkPolicy(synapsev1alpha1.ConfigCheckRequired))
+	now := real
+	e.withChecker(func() time.Time { return now() })
+
+	e.level(a, "debug")
+	e.reconcile(a)
+	old := e.onlyCheckJob()
+	e.reconcile(a)
+	e.ran(old, 2, "usage: synapse")
+	e.reconcile(a)
+
+	now = func() time.Time { return time.Now().Add(checkNotRunRetry + time.Minute) }
+	e.dropPods()
+	e.reconcile(a)
+	job := e.onlyCheckJob()
+	if job.UID == old.UID {
+		t.Fatal("no retry")
+	}
+	// The garbage collector has not removed the old candidate yet, and the
+	// pod ran on it.
+	e.ran(job, 0, "")
+	e.reconcile(a)
+	if st := a.Status.ConfigCheck; st != nil && st.Result == synapsev1alpha1.ConfigCheckPassed {
+		t.Errorf("the retry passed on the candidate of the Job it replaced: %+v", st)
+	}
+	if strings.Contains(e.config(), "level: debug") {
+		t.Error("the config was applied on that verdict")
+	}
+}
+
+// The volume is not optional: a pod starts on any Secret of that name.
+func TestAgent_ForeignCandidateGivesNoVerdict(t *testing.T) {
+	cases := map[string]func(job batchv1.Job) metav1.ObjectMeta{
+		"not owned": func(job batchv1.Job) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Name: job.Name, Namespace: job.Namespace}
+		},
+		"owned by the Job, other content": func(job batchv1.Job) metav1.ObjectMeta {
+			return metav1.ObjectMeta{Name: job.Name, Namespace: job.Namespace, OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(&job, batchv1.SchemeGroupVersion.WithKind("Job"))}}
+		},
+	}
+	for name, meta := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newAgentEnv(t)
+			a := e.running(withHomeNet("10.0.0.0/8"), e.checkPolicy(synapsev1alpha1.ConfigCheckRequired))
+			e.withChecker(real)
+			e.level(a, "debug")
+			e.reconcile(a)
+			job := e.onlyCheckJob()
+			if err := e.k8s.Create(e.ctx, &corev1.Secret{ObjectMeta: meta(job), Data: map[string][]byte{agentConfigKey: []byte("foreign")}}); err != nil {
+				t.Fatal(err)
+			}
+			e.reconcile(a)
+			e.ran(job, 0, "")
+			e.reconcile(a)
+
+			if st := a.Status.ConfigCheck; st != nil && st.Result == synapsev1alpha1.ConfigCheckPassed {
+				t.Errorf("a foreign candidate gave a pass: %+v", st)
+			}
+			if strings.Contains(e.config(), "level: debug") {
+				t.Error("the config was applied on that verdict")
+			}
+			var got corev1.Secret
+			if !e.get(job.Name, &got) || string(got.Data[agentConfigKey]) != "foreign" {
+				t.Error("the foreign Secret was changed")
+			}
+		})
+	}
 }

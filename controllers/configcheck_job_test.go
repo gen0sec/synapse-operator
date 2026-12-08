@@ -214,6 +214,7 @@ func TestJobChecker_TrustsItsOwnJobByKey(t *testing.T) {
 	if got := e.job().Annotations[checkKeyAnnotation]; got != e.in.Key() {
 		t.Fatalf("the Job's key is %q, want %q", got, e.in.Key())
 	}
+	e.check() // the candidate
 	e.pod(e.job(), corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}})
 	if res := e.check(); res.State != checkPassed {
 		t.Fatalf("verdict is %v, want passed", res.State)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -35,9 +36,12 @@ const (
 
 	checkKeyAnnotation  = "synapse.gen0sec.com/check-key"
 	checkPullAnnotation = "synapse.gen0sec.com/check-pull"
-	// checkGenAnnotation is the generation a Job was made for when it checks
-	// a refusal again.
+	// checkGenAnnotation is the generation the candidate of a Job was built
+	// from. A Job outlives hot edits, which are outside the key.
 	checkGenAnnotation = "synapse.gen0sec.com/check-generation"
+	// checkCandidateAnnotation holds a hash of the candidate's data. The
+	// verdict of a pod that read anything else is no verdict.
+	checkCandidateAnnotation = "synapse.gen0sec.com/check-candidate"
 
 	// checkPatience is how long a check may go without a verdict before it
 	// counts as one that could not run.
@@ -142,15 +146,15 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 	if in.RunAsRoot {
 		uid = 0
 	}
+	companion := in.Companion(meta())
 	jobMeta := meta()
-	jobMeta.Annotations = map[string]string{checkKeyAnnotation: in.Key()}
-	if in.Recheck != 0 {
-		jobMeta.Annotations[checkGenAnnotation] = strconv.FormatInt(in.Recheck, 10)
+	jobMeta.Annotations = map[string]string{checkKeyAnnotation: in.Key(), checkCandidateAnnotation: companionHash(companion)}
+	if in.Generation != 0 {
+		jobMeta.Annotations[checkGenAnnotation] = strconv.FormatInt(in.Generation, 10)
 	}
 	jobMeta.OwnerReferences = []metav1.OwnerReference{
 		*metav1.NewControllerRef(in.Owner, synapsev1alpha1.GroupVersion.WithKind(in.Kind)),
 	}
-	companion := in.Companion(meta())
 	var source corev1.VolumeSource
 	switch companion.(type) {
 	case *corev1.Secret:
@@ -228,6 +232,9 @@ func (s checkState) String() string {
 type checkResult struct {
 	State   checkState
 	Message string
+	// Generation is the one the verdict is about: the generation the
+	// candidate was built from. Zero when it is not known.
+	Generation int64
 }
 
 // Checker runs a configuration check. A nil Checker on the reconciler means
@@ -365,9 +372,20 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 	res := checkVerdict(live, own, c.now(), in.APIKey)
 	switch res.State {
 	case checkPending:
-		if err := c.ensureCompanion(ctx, live, companion); err != nil {
+		foreign, err := c.ensureCompanion(ctx, live, companion)
+		if err != nil {
 			return checkResult{}, err
 		}
+		if foreign != "" {
+			return checkResult{State: checkNotRun, Message: foreign}, nil
+		}
+	case checkPassed, checkFailed:
+		if msg, err := c.candidateProblem(ctx, live, companion); err != nil {
+			return checkResult{}, err
+		} else if msg != "" {
+			return checkResult{State: checkNotRun, Message: msg}, nil
+		}
+		res.Generation, _ = strconv.ParseInt(live.Annotations[checkGenAnnotation], 10, 64)
 	case checkImagePull:
 		if live.Annotations[checkPullAnnotation] == "" {
 			if err := c.recordPull(ctx, live, res.Message); err != nil {
@@ -430,9 +448,11 @@ func (c *jobChecker) recordPull(ctx context.Context, job *batchv1.Job, message s
 
 // ensureCompanion creates the files the pod waits for. It is owned by the
 // Job, so it goes with it. It cannot exist before the Job, which owns it.
-func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, companion client.Object) error {
+// It returns a message when an object of that name is there that is not the
+// Job's: the pod must not read it.
+func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, companion client.Object) (string, error) {
 	if job.UID == "" {
-		return nil
+		return "", nil
 	}
 	companion.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: types.UID(job.UID),
@@ -440,24 +460,63 @@ func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, comp
 	}})
 	err := c.Client.Create(ctx, companion)
 	if !apierrors.IsAlreadyExists(err) {
-		return err
+		return "", err
 	}
-	// One that this Job does not control holds another Job's files, and the
-	// pod must not read it. An older check of this owner left it: it goes,
-	// and the next pass makes ours.
 	existing := companion.DeepCopyObject().(client.Object)
 	if err := c.Reader.Get(ctx, client.ObjectKeyFromObject(companion), existing); err != nil {
-		return client.IgnoreNotFound(err)
+		return "", client.IgnoreNotFound(err)
 	}
 	if metav1.IsControlledBy(existing, job) {
-		return nil
+		return "", nil
 	}
+	// One that an older check of this owner left goes, and the next pass
+	// makes ours.
 	ref := metav1.GetControllerOf(existing)
 	if ref != nil && ref.Kind == "Job" && existing.GetLabels()[proxyPartLabel] == proxyPartCheck &&
 		existing.GetLabels()[checkForLabel] == companion.GetLabels()[checkForLabel] {
-		return client.IgnoreNotFound(c.Client.Delete(ctx, existing, client.Preconditions{UID: kptr.To(existing.GetUID())}))
+		return "", client.IgnoreNotFound(c.Client.Delete(ctx, existing, client.Preconditions{UID: kptr.To(existing.GetUID())}))
 	}
-	return nil
+	return fmt.Sprintf("a %s named %s exists and the check does not own it", companionKind(companion), companion.GetName()), nil
+}
+
+// candidateProblem says why a verdict of the Job cannot be trusted: the pod
+// read what the Job's candidate held when it was made, or it read something
+// else.
+func (c *jobChecker) candidateProblem(ctx context.Context, job *batchv1.Job, companion client.Object) (string, error) {
+	existing := companion.DeepCopyObject().(client.Object)
+	err := c.Reader.Get(ctx, client.ObjectKeyFromObject(companion), existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		return fmt.Sprintf("the %s the check read is gone", companionKind(companion)), nil
+	case err != nil:
+		return "", err
+	case !metav1.IsControlledBy(existing, job):
+		return fmt.Sprintf("the %s the check read is not the check's own", companionKind(companion)), nil
+	case job.Annotations[checkCandidateAnnotation] == "" || companionHash(existing) != job.Annotations[checkCandidateAnnotation]:
+		return fmt.Sprintf("the %s the check read does not hold what the check was made with", companionKind(companion)), nil
+	}
+	return "", nil
+}
+
+func companionKind(o client.Object) string {
+	if _, ok := o.(*corev1.Secret); ok {
+		return "Secret"
+	}
+	return "ConfigMap"
+}
+
+// companionHash hashes the files a companion holds.
+func companionHash(o client.Object) string {
+	var data any
+	switch v := o.(type) {
+	case *corev1.Secret:
+		data = v.Data
+	case *corev1.ConfigMap:
+		data = [2]any{v.Data, v.BinaryData}
+	}
+	raw, _ := json.Marshal(data)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // dropOlder deletes the checks of other keys of this owner: a newer spec
@@ -562,8 +621,12 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 		res = checkResult{State: checkNotRun, Message: fmt.Sprintf("synapse refused the configuration, but the check cannot mirror the volumes %s: %s",
 			strings.Join(in.Unmirrored, ", "), res.Message)}
 	}
+	gen := in.Generation
+	if res.Generation != 0 {
+		gen = res.Generation
+	}
 	record := func(result synapsev1alpha1.ConfigCheckResult) (bool, *synapsev1alpha1.ConfigCheckStatus) {
-		return true, &synapsev1alpha1.ConfigCheckStatus{Hash: key, Result: result, Generation: in.Generation}
+		return true, &synapsev1alpha1.ConfigCheckStatus{Hash: key, Result: result, Generation: gen}
 	}
 	var d checkDecision
 	switch res.State {
