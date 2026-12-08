@@ -13,9 +13,10 @@
 #
 # Every grant here is one the controller has been seen to use, and none is
 # missing: the tests in controllers/synapseagent_rbac_test.go run it as this
-# ServiceAccount, holding this role, and fail on either. Nothing is deleted:
-# what an agent owns goes with it through its owner references. The check
-# Jobs are deleted only to be replaced.
+# ServiceAccount, holding this role, and fail on either. The operator deletes
+# no agent and nothing an agent owns, which goes with it through its owner
+# references. The check Jobs are deleted only to be replaced. An agent is
+# patched only to add or remove its baseline-cleanup finalizer.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -29,6 +30,7 @@ rules:
       - get
       - list
       - watch
+      - patch
   - apiGroups:
       - synapse.gen0sec.com
     resources:

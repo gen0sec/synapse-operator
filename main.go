@@ -99,6 +99,7 @@ func main() {
 	var clusterID string
 	var proxyController bool
 	var agentController bool
+	var baselineCleanupImage string
 
 	opts := zap.Options{
 		Development: true,
@@ -152,6 +153,7 @@ func main() {
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "", "Namespace for the shared-status Lease (ingress-mode; defaults to $POD_NAMESPACE, then \"default\").")
 	flag.BoolVar(&proxyController, "proxy-controller", false, "Run SynapseProxy resources (synapse.gen0sec.com/v1alpha1): for each one, render its configuration and create its Deployment, Service and ServiceAccount, and render the routes and certificates of the Ingresses whose IngressClass names it in spec.parameters. Needs the CRD and the role in config/proxy-controller. Composable with the config-hash controller and the resolvers; cannot be combined with --ingress-mode or --config-sync.")
 	flag.BoolVar(&agentController, "agent-controller", false, "Run SynapseAgent resources (synapse.gen0sec.com/v1alpha1): for each one, render its configuration and create its DaemonSet, Secret and ServiceAccount. Needs the CRD in config/crd and the role in config/agent-controller.")
+	flag.StringVar(&baselineCleanupImage, "baseline-cleanup-image", controllers.DefaultBaselineCleanupImage, "Image of the pods that remove the baseline file from a node when a SynapseAgent with spec.eastWest.baseline.removeOnDelete is deleted. The agent's imagePullSecrets pull it, so they must reach its registry; point this at a mirror when they do not. Only used with --agent-controller.")
 	flag.Parse()
 	clusterIDSet := false
 	flag.Visit(func(f *flag.Flag) { clusterIDSet = clusterIDSet || f.Name == "cluster-id" })
@@ -504,7 +506,7 @@ func main() {
 	}
 
 	if agentController {
-		if err = controllers.SetupAgentControllers(mgr, clusterID, jobsMissing); err != nil {
+		if err = controllers.SetupAgentControllers(mgr, clusterID, jobsMissing, baselineCleanupImage); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SynapseAgent")
 			os.Exit(1)
 		}

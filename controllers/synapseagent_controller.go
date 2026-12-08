@@ -76,6 +76,14 @@ type SynapseAgentReconciler struct {
 	// NoJobs is set when the operator may not use Jobs, and the controller
 	// does not watch them.
 	NoJobs bool
+	// Reader reads the cleanup Jobs and the agent's pods live. Nil means
+	// Client.
+	Reader client.Reader
+	// CleanupImage is the image of the pods that remove the baseline file.
+	// Empty means DefaultBaselineCleanupImage.
+	CleanupImage string
+	// Now is the clock of the cleanup timeout. Nil means time.Now.
+	Now func() time.Time
 }
 
 func (r *SynapseAgentReconciler) ruleReader() client.Reader {
@@ -125,8 +133,12 @@ func (r *SynapseAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	if !agent.DeletionTimestamp.IsZero() {
-		// Everything the agent owns goes with it.
-		return ctrl.Result{}, nil
+		// Everything the agent owns goes with it. What stays on the nodes is
+		// removed first when the agent asks for that.
+		return r.finalize(ctx, &agent)
+	}
+	if err := r.syncCleanupFinalizer(ctx, &agent); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	outcome, err := r.reconcile(ctx, &agent)

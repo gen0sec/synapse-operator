@@ -1091,6 +1091,16 @@ spec:
                       survives a pod roll. With it set, east_west.baseline in spec.config is
                       refused.
                     properties:
+                      cleanupTimeoutSeconds:
+                        description: |-
+                          CleanupTimeoutSeconds is how long a delete waits for the nodes to
+                          remove the file. A node that has not by then, a node that is not ready
+                          or gone, is skipped with a warning, and the delete goes on. Unset
+                          means 300.
+                        format: int64
+                        maximum: 3600
+                        minimum: 10
+                        type: integer
                       enabled:
                         description: |-
                           Enabled turns the baseline on. The operator then keeps its file on the
@@ -1119,6 +1129,14 @@ spec:
                         maximum: 604800
                         minimum: 60
                         type: integer
+                      removeOnDelete:
+                        description: |-
+                          RemoveOnDelete removes the baseline file from every node that has it
+                          when the agent is deleted. Unset or false leaves the file, and the
+                          agent has no finalizer. The operator needs to be allowed to use Jobs:
+                          without that, the file stays and the delete goes through with a
+                          warning.
+                        type: boolean
                     required:
                     - enabled
                     type: object

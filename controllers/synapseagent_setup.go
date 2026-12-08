@@ -51,16 +51,22 @@ const agentAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
 // is refused when it holds a control character.
 //
 // jobsMissing is what CheckJobAccess found the operator may not do with Jobs,
-// or empty. Without Jobs, configurations are applied unchecked.
-func SetupAgentControllers(mgr ctrl.Manager, clusterID, jobsMissing string) error {
+// or empty. Without Jobs, configurations are applied unchecked, and a deleted
+// agent does not wait for its baseline file to be removed.
+//
+// cleanupImage is the image of the pods that remove that file; empty takes
+// DefaultBaselineCleanupImage.
+func SetupAgentControllers(mgr ctrl.Manager, clusterID, jobsMissing, cleanupImage string) error {
 	if err := ValidateClusterID(clusterID); err != nil {
 		return err
 	}
 	agents := &SynapseAgentReconciler{
-		Client:    mgr.GetClient(),
-		Recorder:  mgr.GetEventRecorderFor("synapse-agent"),
-		ClusterID: clusterID,
-		Checker:   &jobChecker{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()},
+		Client:       mgr.GetClient(),
+		Reader:       mgr.GetAPIReader(),
+		Recorder:     mgr.GetEventRecorderFor("synapse-agent"),
+		ClusterID:    clusterID,
+		CleanupImage: cleanupImage,
+		Checker:      &jobChecker{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()},
 	}
 	if jobsMissing != "" {
 		mgr.GetLogger().Info("the operator may not use Jobs: configurations are not checked before they are applied (policy Required holds them). The role that allows it is in "+agentRoleInstall, "missing", jobsMissing)
