@@ -10,7 +10,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	kptr "k8s.io/utils/ptr"
+
+	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
+
+const testConfigSecret = "edge-config-0123456789"
+
+func proxyOf(in checkInput) *synapsev1alpha1.SynapseProxy {
+	return in.Owner.(*synapsev1alpha1.SynapseProxy)
+}
 
 func testCheckInput() checkInput {
 	p := proxyForConfig()
@@ -23,7 +31,7 @@ func testCheckInput() checkInput {
 			MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"a"}}},
 		}}},
 	}}
-	return checkInput{Proxy: p, ConfigSecret: "edge-config-0123456789", ConfigHash: "0123456789abcdef", APIKey: "k-secret"}
+	return proxyCheckInput(p, testConfigSecret, "0123456789abcdef", "k-secret", "")
 }
 
 func volume(t *testing.T, pod corev1.PodSpec, name string) corev1.Volume {
@@ -39,7 +47,8 @@ func volume(t *testing.T, pod corev1.PodSpec, name string) corev1.Volume {
 
 func TestCheckJob_Pod(t *testing.T) {
 	in := testCheckInput()
-	job, stub := buildCheckJob(in)
+	job, companion := buildCheckJob(in)
+	stub := companion.(*corev1.ConfigMap)
 	pod := job.Spec.Template.Spec
 
 	if want := "edge-chk-" + in.Key()[:8]; job.Name != want || stub.Name != want {
@@ -89,8 +98,8 @@ func TestCheckJob_Pod(t *testing.T) {
 		t.Fatalf("containers are %d and %d init", len(pod.Containers), len(pod.InitContainers))
 	}
 	c := pod.Containers[0]
-	if c.Image != in.Proxy.Spec.Image {
-		t.Errorf("the image is %q, want the workload's %q", c.Image, in.Proxy.Spec.Image)
+	if c.Image != in.Image {
+		t.Errorf("the image is %q, want the workload's %q", c.Image, in.Image)
 	}
 	if got, want := strings.Join(c.Args, " "), "--config /etc/synapse/config/config.yaml --check-config"; got != want {
 		t.Errorf("args are %q, want %q", got, want)
@@ -114,8 +123,8 @@ func TestCheckJob_Pod(t *testing.T) {
 	if len(pod.Volumes) != 2 || len(c.VolumeMounts) != 2 {
 		t.Fatalf("volumes are %+v", pod.Volumes)
 	}
-	if got := volume(t, pod, "config").Secret; got == nil || got.SecretName != in.ConfigSecret {
-		t.Errorf("the config volume is %+v, want Secret %q", got, in.ConfigSecret)
+	if got := volume(t, pod, "config").Secret; got == nil || got.SecretName != testConfigSecret {
+		t.Errorf("the config volume is %+v, want Secret %q", got, testConfigSecret)
 	}
 	if got := volume(t, pod, "upstreams").ConfigMap; got == nil || got.Name != stub.Name {
 		t.Errorf("the upstreams volume is %+v, want ConfigMap %q", got, stub.Name)
@@ -167,8 +176,9 @@ func envEqual(a, b []corev1.EnvVar) bool {
 
 func TestCheckJob_NameFitsAndFollowsTheKey(t *testing.T) {
 	in := testCheckInput()
-	in.Proxy.Name = strings.Repeat("p", 63)
-	job, stub := buildCheckJob(in)
+	in.Owner.SetName(strings.Repeat("p", 63))
+	job, companion := buildCheckJob(in)
+	stub := companion.(*corev1.ConfigMap)
 	if len(job.Name) > 63 || !strings.HasSuffix(job.Name, "-chk-"+in.Key()[:8]) || stub.Name != job.Name {
 		t.Errorf("name %q (%d)", job.Name, len(job.Name))
 	}
@@ -178,7 +188,7 @@ func TestCheckJob_NameFitsAndFollowsTheKey(t *testing.T) {
 	other.ConfigHash = "fedcba9876543210"
 	changedConfig, _ := buildCheckJob(other)
 	other = testCheckInput()
-	other.Proxy.Spec.Image = "example.test/synapse:2.0.0"
+	other.Image = "example.test/synapse:2.0.0"
 	changedImage, _ := buildCheckJob(other)
 	first, _ := buildCheckJob(testCheckInput())
 	if first.Name != same.Name || first.Name == changedConfig.Name || first.Name == changedImage.Name {
@@ -190,9 +200,10 @@ func TestCheckJob_NameFitsAndFollowsTheKey(t *testing.T) {
 // be counted, restarted and served to by the proxy it only tests.
 func TestCheckJob_DoesNotMatchTheWorkloadSelector(t *testing.T) {
 	in := testCheckInput()
-	job, stub := buildCheckJob(in)
-	selector := labels.SelectorFromSet(proxySelector(in.Proxy))
-	deploy := buildProxyDeployment(in.Proxy, in.ConfigSecret)
+	job, companion := buildCheckJob(in)
+	stub := companion.(*corev1.ConfigMap)
+	selector := labels.SelectorFromSet(proxySelector(proxyOf(in)))
+	deploy := buildProxyDeployment(proxyOf(in), testConfigSecret)
 	workload, err := metav1.LabelSelectorAsSelector(deploy.Spec.Selector)
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +223,7 @@ func TestCheckJob_DoesNotMatchTheWorkloadSelector(t *testing.T) {
 	if job.Spec.Selector != nil && len(job.Spec.Selector.MatchLabels) > 0 && workload.Matches(labels.Set(job.Spec.Selector.MatchLabels)) {
 		t.Errorf("the Job's own selector matches the workload")
 	}
-	for _, svcSel := range []map[string]string{proxySelector(in.Proxy)} {
+	for _, svcSel := range []map[string]string{proxySelector(proxyOf(in))} {
 		if labels.SelectorFromSet(svcSel).Matches(labels.Set(job.Spec.Template.Labels)) {
 			t.Error("the proxy's Service would select the check pod")
 		}
@@ -221,8 +232,8 @@ func TestCheckJob_DoesNotMatchTheWorkloadSelector(t *testing.T) {
 
 func TestCheckKey_IsNotSplicedAcrossFields(t *testing.T) {
 	a, b := testCheckInput(), testCheckInput()
-	a.Proxy.Spec.Image, a.ConfigHash = "img", "xhash"
-	b.Proxy.Spec.Image, b.ConfigHash = "imgx", "hash"
+	a.Image, a.ConfigHash = "img", "xhash"
+	b.Image, b.ConfigHash = "imgx", "hash"
 	if a.Key() == b.Key() {
 		t.Error("two different (image, hash) pairs share a key")
 	}
@@ -334,5 +345,21 @@ func TestCheckMessage_KeepsErrorLinesAndCaps(t *testing.T) {
 	}
 	if !strings.HasPrefix(got, "error: é") || strings.ContainsRune(got, '�') {
 		t.Errorf("the cap cut a character: %q", got[len(got)-4:])
+	}
+}
+
+func TestCheckJob_PodAsRoot(t *testing.T) {
+	in := testCheckInput()
+	in.RunAsRoot = true
+	job, _ := buildCheckJob(in)
+	pod := job.Spec.Template.Spec
+	psc := pod.SecurityContext
+	if psc == nil || kptr.Deref(psc.RunAsUser, -1) != 0 || kptr.Deref(psc.RunAsGroup, -1) != 0 || kptr.Deref(psc.RunAsNonRoot, true) {
+		t.Errorf("the pod's security context is %+v, want root", psc)
+	}
+	c := pod.Containers[0].SecurityContext
+	if kptr.Deref(c.RunAsNonRoot, true) || len(c.Capabilities.Drop) != 1 || c.Capabilities.Drop[0] != "ALL" || len(c.Capabilities.Add) != 0 ||
+		kptr.Deref(c.AllowPrivilegeEscalation, true) || !kptr.Deref(c.ReadOnlyRootFilesystem, false) {
+		t.Errorf("the container's security context is %+v", c)
 	}
 }

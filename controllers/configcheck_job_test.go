@@ -49,7 +49,7 @@ func newJobCheckerEnv(t *testing.T) *jobCheckerEnv {
 			},
 		}).Build()
 	e.c = c
-	e.in.Proxy.UID = types.UID("proxy-uid")
+	e.in.Owner.SetUID(types.UID("proxy-uid"))
 	e.jc = &jobChecker{Client: c, Reader: c, Now: func() time.Time { return e.now }}
 	return e
 }
@@ -100,7 +100,7 @@ func (e *jobCheckerEnv) pod(job *batchv1.Job, state corev1.ContainerState) {
 
 func (e *jobCheckerEnv) dropPods() {
 	e.t.Helper()
-	if err := e.c.DeleteAllOf(e.ctx, &corev1.Pod{}, client.InNamespace(e.in.Proxy.Namespace)); err != nil {
+	if err := e.c.DeleteAllOf(e.ctx, &corev1.Pod{}, client.InNamespace(e.in.Owner.GetNamespace())); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -214,6 +214,7 @@ func TestJobChecker_TrustsItsOwnJobByKey(t *testing.T) {
 	if got := e.job().Annotations[checkKeyAnnotation]; got != e.in.Key() {
 		t.Fatalf("the Job's key is %q, want %q", got, e.in.Key())
 	}
+	e.check() // the candidate
 	e.pod(e.job(), corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}})
 	if res := e.check(); res.State != checkPassed {
 		t.Fatalf("verdict is %v, want passed", res.State)
@@ -224,15 +225,15 @@ func TestJobChecker_DropOlderLeavesJobsItDoesNotControl(t *testing.T) {
 	e := newJobCheckerEnv(t)
 	other := func(name string, owner []metav1.OwnerReference) {
 		j := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
-			Namespace: e.in.Proxy.Namespace, Name: name, OwnerReferences: owner,
-			Labels: map[string]string{proxyPartLabel: proxyPartCheck, checkForLabel: e.in.Proxy.Name},
+			Namespace: e.in.Owner.GetNamespace(), Name: name, OwnerReferences: owner,
+			Labels: map[string]string{proxyPartLabel: proxyPartCheck, checkForLabel: e.in.Owner.GetName()},
 		}}
 		if err := e.c.Create(e.ctx, j); err != nil {
 			t.Fatal(err)
 		}
 	}
 	other("someone-elses", nil)
-	other("ours-and-older", []metav1.OwnerReference{*metav1.NewControllerRef(e.in.Proxy, synapsev1alpha1.GroupVersion.WithKind("SynapseProxy"))})
+	other("ours-and-older", []metav1.OwnerReference{*metav1.NewControllerRef(e.in.Owner, synapsev1alpha1.GroupVersion.WithKind("SynapseProxy"))})
 
 	e.check()
 

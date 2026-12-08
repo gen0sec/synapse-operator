@@ -465,6 +465,24 @@ Where the `SynapseProxy` controller is installed too, `config/proxy-controller` 
 - **Synapse 0.8.10 needs a newer kernel for the BPF firewall on some hosts.** On an architecture other than x86-64, the BPF firewall refuses to load below Linux 5.17. Nodes of such an architecture MUST run a kernel from 5.17 or later. On x86-64 the supported kernels are 5.10 LTS and later.
 - **Synapse 0.8.10 without `HOME_NET` counts the private ranges as home.** The operator always renders `HOME_NET` for a `SynapseAgent`, from `spec.ids.homeNet` or from the cluster, so this default does not apply to it.
 
+### Configuration check
+
+Before a configuration that restarts the pods reaches the agent's Secret and DaemonSet, the operator runs the agent's own image with `synapse --check-config` against it, in a Job. The image MUST be Synapse 0.8.9 or newer.
+
+`spec.configCheck.policy` and `status.configCheck` work as for a [`SynapseProxy`](#configuration-check): `IfPossible` (default), `Required` and `Off`, and the same reasons on `ConfigValid`. A refusal holds the configuration, and the running DaemonSet and its Secret are left as they are.
+
+- **It is not a canary.** The Job runs without the host. It does not mount `hostPath` volumes, which includes the baseline and the EVE log, and it has no host network or PID, no privilege and no capabilities. A failure that is specific to a node (a missing device, an interface that does not exist, a kernel without XDP) is not found by it, and still stalls the roll at the first node.
+- **The check pod runs as root with no capabilities,** like the agent reads its files: a `*_file` secret that only root can read is then read as it is by the agent. The root filesystem is read-only and privilege escalation is off. In a namespace whose Pod Security level is `restricted`, the pod is refused admission, so the check gets no verdict and does not run. `IfPossible` applies the configuration with the `CheckConfigNotRun` warning while `Required` holds it.
+- **What it mounts.** It mounts your `spec.volumes` that are ConfigMaps or Secrets, and the `configMap`, `secret` and `downwardAPI` sources of projected ones, read-only, at the paths of `spec.volumeMounts`. A projected `serviceAccountToken`, `clusterTrustBundle` or `podCertificate` is left out, so the check never holds an identity the agent's pods have.
+- **A volume it cannot mirror is not a verdict.** A volume of another kind that a mount uses (an `emptyDir`, a persistent volume, a CSI volume, a `hostPath`), or a projected volume that lost a source, is missing from the check. When Synapse refuses the configuration with such a volume mounted, the refusal may come from it: the result is `NotRun`. `IfPossible` applies the configuration with a `CheckConfigNotRun` warning that names the volumes, and `Required` holds it and tries again. A pass is a pass.
+- **Hot IDS changes are not checked,** while the configuration is accepted. The check is keyed by the image, the restart hash, and the mirrored volumes and mounts, so a change to HOME_NET or the rules runs no Job and the Secret is written in place. A change to a volume or a mount is a new key, and is checked before the DaemonSet rolls. While a check is refused, hot changes are held with it.
+- **A refusal is checked again when the spec changes.** `status.configCheck.generation` is the `metadata.generation` it was reached at. A later generation runs the check once more against the candidate and what the volumes hold now, so that fixing a Secret or ConfigMap the check mounts, together with any spec edit, ends the hold.
+- **An image bump is checked against the configuration that is running.**
+- **The Job mounts the same configuration as the workload, API key included.** The candidate configuration is a Secret owned by the Job, which its time to live removes. Anyone who may read Secrets in the namespace may read it until then.
+- **Without access to Jobs,** the operator starts without watching them and checks nothing: `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. Restart the operator after fixing the role.
+
+The Job and pod rules are in `config/agent-controller/rbac.yaml`.
+
 ### Custom IDS rules
 
 `spec.ids.rules` lists up to 16 sources of rule files. Each source is a `configMapRef` or a `secretRef` in the agent's namespace, and may name `keys`. Without `keys`, every key that ends in `.rules` is used.
@@ -655,7 +673,7 @@ spec:
 
 | Condition | Meaning |
 |---|---|
-| `ConfigValid` | `True` (`Rendered`) when the spec renders to a Synapse configuration. `False` carries `InvalidConfig` (a refused key, an entry that is not an address, bad text), `InvalidVolumes` (a volume or mount the operator refuses), `SecretNotFound` or `SecretKeyNotFound` (the API-key reference), `RulesSourceNotFound`, `RulesKeyNotFound`, `RulesSourceInvalid` or `RulesTooLarge` (`spec.ids.rules`) |
+| `ConfigValid` | `True` (`Rendered`) when the spec renders to a Synapse configuration. `False` carries `InvalidConfig` (a refused key, an entry that is not an address, bad text), `InvalidVolumes` (a volume or mount the operator refuses), `SecretNotFound` or `SecretKeyNotFound` (the API-key reference), `RulesSourceNotFound`, `RulesKeyNotFound`, `RulesSourceInvalid` or `RulesTooLarge` (`spec.ids.rules`), `CheckConfigFailed`, `CheckPending`, `CheckConfigNotRun` or `CheckImageNotPulled` (the configuration check) |
 | `Ready` | The DaemonSet runs the spec as it is written |
 | `ClusterIDMatches` | Advisory. Present only with `spec.platform.identity.enabled: true`, and only when a cluster id is in play. `True` with `Matches` (`spec.platform.identity.cluster` equals the operator's id) or `FromOperator` (the agent takes the operator's id). `False` with `Mismatch`: the two differ, or the agent sets an id and the operator has none, so the producers upload to another path than the agent reads. Never touches `Ready` |
 | `EastWestObserved` | Advisory. Present only with `spec.platform.identity.enabled: true`. `True` with `Observing`: the rendered configuration names a non-blank `capture.observe_interfaces` entry. `False` with `NothingObserved`: `spec.hostNetwork` is `false`, `capture.enabled` is `false`, or `observe_interfaces` is empty. The message says what to change. It reads the rendered configuration, not the node. Never touches `Ready` |

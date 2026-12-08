@@ -124,6 +124,7 @@ func TestProxy_RefusedCheckLeavesTheRunningProxyAlone(t *testing.T) {
 	e.debug(p, "debug")
 	e.reconcile(p)
 	job := e.onlyCheckJob()
+	e.reconcile(p) // the candidate, which the pod needs
 	e.ran(job, 1, "warning: security_rules.yaml missing\nerror: routes: unknown field\n")
 	e.reconcile(p)
 
@@ -170,6 +171,7 @@ func TestProxy_PassedCheckRollsThePods(t *testing.T) {
 
 	e.debug(p, "debug")
 	e.reconcile(p)
+	e.reconcile(p) // the candidate, which the pod needs
 	e.ran(e.onlyCheckJob(), 0, "")
 	e.reconcile(p)
 
@@ -503,7 +505,7 @@ func TestProxy_NoRuleForJobsStillApplies(t *testing.T) {
 		p := e.running()
 		first := e.configSecretName()
 		events := e.withChecker(real)
-		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t)}
+		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t), Install: proxyInstall}
 
 		e.debug(p, "debug")
 		e.reconcile(p)
@@ -523,7 +525,7 @@ func TestProxy_NoRuleForJobsStillApplies(t *testing.T) {
 		p := e.running(e.policy(synapsev1alpha1.ConfigCheckRequired))
 		first := e.configSecretName()
 		e.withChecker(real)
-		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t)}
+		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t), Install: proxyInstall}
 
 		e.debug(p, "debug")
 		res := e.reconcile(p)
@@ -574,6 +576,12 @@ func TestProxy_RequiredRetryRunsANewCheck(t *testing.T) {
 	if err := e.k8s.Delete(e.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: old.Name + "-pod"}}); err != nil {
 		t.Fatal(err)
 	}
+	// And with the candidate it owned, which the new Job's pod must not read.
+	if err := e.k8s.Delete(e.ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: old.Name}}); client.IgnoreNotFound(err) != nil {
+		t.Fatal(err)
+	}
+	now = real     // the new Job is young again
+	e.reconcile(p) // the new candidate, which the pod needs
 	e.ran(job, 0, "")
 	e.reconcile(p)
 	if e.configSecretName() == first {

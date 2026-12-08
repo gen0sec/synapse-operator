@@ -12,6 +12,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -37,6 +38,13 @@ const agentRoleManifest = "../config/agent-controller/rbac.yaml"
 // given. The returned function stops it and gives the manager's error.
 func runAgentController(t *testing.T, cfg *rest.Config, namespace ...string) (stop func() error) {
 	t.Helper()
+	return runAgentControllerWith(t, cfg, "", namespace...)
+}
+
+// runAgentControllerWith is runAgentController where the access to Jobs has
+// been looked at, and found missing what jobsMissing says.
+func runAgentControllerWith(t *testing.T, cfg *rest.Config, jobsMissing string, namespace ...string) (stop func() error) {
+	t.Helper()
 	options := ctrl.Options{
 		Scheme:                 proxyTestScheme(t),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
@@ -50,7 +58,7 @@ func runAgentController(t *testing.T, cfg *rest.Config, namespace ...string) (st
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SetupAgentControllers(mgr, ""); err != nil {
+	if err := SetupAgentControllers(mgr, "", jobsMissing); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -143,6 +151,7 @@ func (s *agentStory) run() bool {
 		return ""
 	}
 	s.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: s.ns}})
+	playKubelet(s.t, s.k8s, s.ctx, s.ns)
 
 	// What HOME_NET is made of.
 	node := testNode(fmt.Sprintf("%s-node", s.ns), "192.0.2.211", "198.51.100.0/24")
@@ -403,5 +412,54 @@ func TestAgentRole_GrantsNoWriteItDoesNotUse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A role that predates the configuration check has no rule for Jobs. An
+// operator that registered a watch on them would not start: its cache of
+// Jobs would never fill, and the manager would stop with every controller.
+// It looks first, applies configurations unchecked, and says why.
+func TestAgentRole_WithoutJobsConfigurationsAreAppliedUnchecked(t *testing.T) {
+	role, _ := loadRole(t, agentRoleManifest)
+	admin := rbacAdmin(t)
+	var older []grant
+	for _, g := range grantsOf(t, role) {
+		if g.group != "batch" || g.resource != "jobs" {
+			older = append(older, g)
+		}
+	}
+	name := fmt.Sprintf("agent-role-%d", rbacTestRuns.Add(1))
+	cfg, operator := operatorHolding(t, admin, roleOf(name, older), bindingOf(name),
+		grant{"batch", "jobs", readGrant}, grant{"batch", "jobs", "create"}, grant{"batch", "jobs", "delete"})
+	as, err := client.New(cfg, client.Options{Scheme: proxyTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing, err := CheckJobAccess(context.Background(), as, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing == "" {
+		t.Fatal("an operator with no rule for Jobs is found to have them")
+	}
+
+	story := newAgentStory(t, admin, operator)
+	stop := runAgentControllerWith(t, cfg, missing, story.ns)
+	finished := story.run()
+	if err := stop(); err != nil {
+		t.Errorf("manager: %v", err)
+	}
+	if got := operator.refusals(); len(got) > 0 {
+		t.Errorf("the operator was refused:\n  %s", strings.Join(got, "\n  "))
+	}
+	if !finished {
+		t.Error("the story stopped early")
+	}
+	var jobs batchv1.JobList
+	if err := admin.List(context.Background(), &jobs, client.InNamespace(story.ns)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) > 0 {
+		t.Errorf("%d Jobs were made by an operator that may not make them", len(jobs.Items))
 	}
 }

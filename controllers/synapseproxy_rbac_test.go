@@ -721,10 +721,10 @@ func (s *proxyStory) run() bool {
 // playKubelet runs the pod of every configuration check to the end, with
 // exit 0: a test API server has no node, and no Job controller either. The
 // pod first cannot pull its image, until the operator has said so on its Job.
-func (s *proxyStory) playKubelet() {
-	ctx, cancel := context.WithCancel(s.ctx)
+func playKubelet(t *testing.T, k8s client.Client, parent context.Context, ns string) {
+	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
-	s.t.Cleanup(func() {
+	t.Cleanup(func() {
 		cancel()
 		<-done
 	})
@@ -735,33 +735,33 @@ func (s *proxyStory) playKubelet() {
 			job.Annotations = map[string]string{}
 		}
 		job.Annotations["test/kubelet"] = value
-		_ = s.k8s.Patch(ctx, job, client.MergeFrom(base))
+		_ = k8s.Patch(ctx, job, client.MergeFrom(base))
 	}
 	state := func(pod *corev1.Pod, st corev1.ContainerState) error {
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "synapse", State: st}}
-		return s.k8s.Status().Update(ctx, pod)
+		return k8s.Status().Update(ctx, pod)
 	}
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
 			time.Sleep(20 * time.Millisecond)
 			var jobs batchv1.JobList
-			if err := s.k8s.List(ctx, &jobs, client.InNamespace(s.ns), client.MatchingLabels{proxyPartLabel: proxyPartCheck}); err != nil {
+			if err := k8s.List(ctx, &jobs, client.InNamespace(ns), client.MatchingLabels{proxyPartLabel: proxyPartCheck}); err != nil {
 				continue
 			}
 			for i := range jobs.Items {
 				job := &jobs.Items[i]
 				pod := &corev1.Pod{}
-				switch err := s.k8s.Get(ctx, client.ObjectKey{Namespace: s.ns, Name: job.Name + "-pod"}, pod); {
+				switch err := k8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: job.Name + "-pod"}, pod); {
 				case apierrors.IsNotFound(err):
 					pod = &corev1.Pod{
 						ObjectMeta: metav1.ObjectMeta{
-							Namespace: s.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name},
+							Namespace: ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name},
 							OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
 						},
 						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "synapse", Image: "example.test/synapse:1.0.0"}}},
 					}
-					if s.k8s.Create(ctx, pod) == nil &&
+					if k8s.Create(ctx, pod) == nil &&
 						state(pod, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}) == nil {
 						touch(job, "pulling")
 					}
@@ -774,6 +774,8 @@ func (s *proxyStory) playKubelet() {
 		}
 	}()
 }
+
+func (s *proxyStory) playKubelet() { playKubelet(s.t, s.k8s, s.ctx, s.ns) }
 
 func newProxyStory(t *testing.T, admin client.Client, operator *asked) *proxyStory {
 	return &proxyStory{
