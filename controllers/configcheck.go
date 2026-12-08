@@ -372,6 +372,21 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 	res := checkVerdict(live, own, c.now(), in.APIKey)
 	switch res.State {
 	case checkPending:
+		// The candidate is made after the Job, from this pass's data. When a
+		// hot edit moved it, the Job's hash can no longer match: start over.
+		if live.Annotations[checkCandidateAnnotation] != companionHash(companion) {
+			probe := companion.DeepCopyObject().(client.Object)
+			err := c.Reader.Get(ctx, client.ObjectKeyFromObject(companion), probe)
+			if apierrors.IsNotFound(err) {
+				if err := c.remove(ctx, live); err != nil {
+					return checkResult{}, err
+				}
+				res, _, err := c.create(ctx, job)
+				return res, err
+			} else if err != nil {
+				return checkResult{}, err
+			}
+		}
 		foreign, err := c.ensureCompanion(ctx, live, companion)
 		if err != nil {
 			return checkResult{}, err
@@ -430,7 +445,7 @@ func (c *jobChecker) create(ctx context.Context, job *batchv1.Job) (checkResult,
 }
 
 func (c *jobChecker) remove(ctx context.Context, job *batchv1.Job) error {
-	err := c.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground))
+	err := c.Client.Delete(ctx, job, client.Preconditions{UID: &job.UID}, client.PropagationPolicy(metav1.DeletePropagationBackground))
 	return client.IgnoreNotFound(err)
 }
 

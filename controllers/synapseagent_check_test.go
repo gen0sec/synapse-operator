@@ -963,3 +963,32 @@ func TestAgent_ForeignCandidateGivesNoVerdict(t *testing.T) {
 		})
 	}
 }
+
+// The candidate is made on the pass after the Job, from that pass's data. A
+// hot edit in between must not leave a Job whose hash says otherwise.
+func TestAgent_HotEditBeforeTheCandidateIsCheckedOnTheNewData(t *testing.T) {
+	e := newAgentEnv(t)
+	a := e.running(withHomeNet("10.0.0.0/8"))
+	e.withChecker(real)
+
+	e.level(a, "debug")
+	e.reconcile(a)
+	first := e.onlyCheckJob()
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.IDS.HomeNet = []string{"192.0.2.0/24"} })
+	e.reconcile(a)
+	e.reconcile(a) // the candidate
+	job := e.onlyCheckJob()
+	if job.UID == first.UID {
+		t.Fatal("the Job was kept although its candidate would differ from what it was made with")
+	}
+	e.ran(job, 0, "")
+	e.reconcile(a)
+
+	st := a.Status.ConfigCheck
+	if st == nil || st.Result != synapsev1alpha1.ConfigCheckPassed {
+		t.Fatalf("status.configCheck is %+v, want a pass", st)
+	}
+	if !strings.Contains(e.config(), "192.0.2.0/24") || !strings.Contains(e.config(), "level: debug") {
+		t.Errorf("the checked config was not released:\n%s", e.config())
+	}
+}
