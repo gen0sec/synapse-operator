@@ -1597,6 +1597,315 @@ spec:
                         has(self.csp) || (has(self.disableCSP) && self.disableCSP)
                     - message: csp and disableCSP are mutually exclusive
                       rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                  sets:
+                    description: |-
+                      Sets are named page sets that a host can choose with the annotation
+                      synapse.gen0sec.com/response-pages. A set reads its templates from
+                      the same ConfigMap and overrides only the pages it defines. The other
+                      pages of the host stay the pages above.
+                    items:
+                      description: ResponsePageSet is a named set of pages.
+                      properties:
+                        block:
+                          description: Block is the page of a request the WAF blocks.
+                          properties:
+                            csp:
+                              description: |-
+                                CSP is the Content-Security-Policy of the page, in place of Synapse's
+                                own. {nonce} stands for the page's nonce. It is printable ASCII, at
+                                most 4096 bytes.
+                              maxLength: 4096
+                              minLength: 1
+                              pattern: ^[ -~]+$
+                              type: string
+                            disableCSP:
+                              description: DisableCSP sends no Content-Security-Policy
+                                on the page.
+                              type: boolean
+                            html:
+                              description: HTML is the key of the HTML template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            json:
+                              description: JSON is the key of the JSON template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            text:
+                              description: Text is the key of the plain-text template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set at least one of html, json, text, csp and
+                              disableCSP
+                            rule: has(self.html) || has(self.json) || has(self.text)
+                              || has(self.csp) || (has(self.disableCSP) && self.disableCSP)
+                          - message: csp and disableCSP are mutually exclusive
+                            rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                        challenge:
+                          description: |-
+                            Challenge is the CAPTCHA page. Its templates MUST call captcha_form()
+                            exactly once.
+                          properties:
+                            csp:
+                              description: |-
+                                CSP is the Content-Security-Policy of the page, in place of Synapse's
+                                own. {nonce} stands for the page's nonce. It is printable ASCII, at
+                                most 4096 bytes.
+                              maxLength: 4096
+                              minLength: 1
+                              pattern: ^[ -~]+$
+                              type: string
+                            disableCSP:
+                              description: DisableCSP sends no Content-Security-Policy
+                                on the page.
+                              type: boolean
+                            html:
+                              description: HTML is the key of the HTML template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            json:
+                              description: JSON is the key of the JSON template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            text:
+                              description: Text is the key of the plain-text template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set at least one of html, json, text, csp and
+                              disableCSP
+                            rule: has(self.html) || has(self.json) || has(self.text)
+                              || has(self.csp) || (has(self.disableCSP) && self.disableCSP)
+                          - message: csp and disableCSP are mutually exclusive
+                            rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                        challengeFailed:
+                          description: |-
+                            ChallengeFailed is the page of a failed CAPTCHA answer. Its templates
+                            MAY call captcha_form() once.
+                          properties:
+                            csp:
+                              description: |-
+                                CSP is the Content-Security-Policy of the page, in place of Synapse's
+                                own. {nonce} stands for the page's nonce. It is printable ASCII, at
+                                most 4096 bytes.
+                              maxLength: 4096
+                              minLength: 1
+                              pattern: ^[ -~]+$
+                              type: string
+                            disableCSP:
+                              description: DisableCSP sends no Content-Security-Policy
+                                on the page.
+                              type: boolean
+                            html:
+                              description: HTML is the key of the HTML template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            json:
+                              description: JSON is the key of the JSON template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            text:
+                              description: Text is the key of the plain-text template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set at least one of html, json, text, csp and
+                              disableCSP
+                            rule: has(self.html) || has(self.json) || has(self.text)
+                              || has(self.csp) || (has(self.disableCSP) && self.disableCSP)
+                          - message: csp and disableCSP are mutually exclusive
+                            rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                        deny:
+                          description: Deny is the page of a request an access rule
+                            denies.
+                          properties:
+                            csp:
+                              description: |-
+                                CSP is the Content-Security-Policy of the page, in place of Synapse's
+                                own. {nonce} stands for the page's nonce. It is printable ASCII, at
+                                most 4096 bytes.
+                              maxLength: 4096
+                              minLength: 1
+                              pattern: ^[ -~]+$
+                              type: string
+                            disableCSP:
+                              description: DisableCSP sends no Content-Security-Policy
+                                on the page.
+                              type: boolean
+                            html:
+                              description: HTML is the key of the HTML template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            json:
+                              description: JSON is the key of the JSON template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            text:
+                              description: Text is the key of the plain-text template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set at least one of html, json, text, csp and
+                              disableCSP
+                            rule: has(self.html) || has(self.json) || has(self.text)
+                              || has(self.csp) || (has(self.disableCSP) && self.disableCSP)
+                          - message: csp and disableCSP are mutually exclusive
+                            rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                        error:
+                          description: Error is the page of an error the proxy raises.
+                          properties:
+                            csp:
+                              description: |-
+                                CSP is the Content-Security-Policy of the page, in place of Synapse's
+                                own. {nonce} stands for the page's nonce. It is printable ASCII, at
+                                most 4096 bytes.
+                              maxLength: 4096
+                              minLength: 1
+                              pattern: ^[ -~]+$
+                              type: string
+                            disableCSP:
+                              description: DisableCSP sends no Content-Security-Policy
+                                on the page.
+                              type: boolean
+                            html:
+                              description: HTML is the key of the HTML template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            json:
+                              description: JSON is the key of the JSON template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            text:
+                              description: Text is the key of the plain-text template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set at least one of html, json, text, csp and
+                              disableCSP
+                            rule: has(self.html) || has(self.json) || has(self.text)
+                              || has(self.csp) || (has(self.disableCSP) && self.disableCSP)
+                          - message: csp and disableCSP are mutually exclusive
+                            rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                        name:
+                          description: Name is the value of the annotation that chooses
+                            the set.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        rateLimited:
+                          description: RateLimited is the page of a request over a
+                            rate limit.
+                          properties:
+                            csp:
+                              description: |-
+                                CSP is the Content-Security-Policy of the page, in place of Synapse's
+                                own. {nonce} stands for the page's nonce. It is printable ASCII, at
+                                most 4096 bytes.
+                              maxLength: 4096
+                              minLength: 1
+                              pattern: ^[ -~]+$
+                              type: string
+                            disableCSP:
+                              description: DisableCSP sends no Content-Security-Policy
+                                on the page.
+                              type: boolean
+                            html:
+                              description: HTML is the key of the HTML template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            json:
+                              description: JSON is the key of the JSON template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            text:
+                              description: Text is the key of the plain-text template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set at least one of html, json, text, csp and
+                              disableCSP
+                            rule: has(self.html) || has(self.json) || has(self.text)
+                              || has(self.csp) || (has(self.disableCSP) && self.disableCSP)
+                          - message: csp and disableCSP are mutually exclusive
+                            rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                        requestError:
+                          description: RequestError is the page of a request the proxy
+                            refuses as malformed.
+                          properties:
+                            csp:
+                              description: |-
+                                CSP is the Content-Security-Policy of the page, in place of Synapse's
+                                own. {nonce} stands for the page's nonce. It is printable ASCII, at
+                                most 4096 bytes.
+                              maxLength: 4096
+                              minLength: 1
+                              pattern: ^[ -~]+$
+                              type: string
+                            disableCSP:
+                              description: DisableCSP sends no Content-Security-Policy
+                                on the page.
+                              type: boolean
+                            html:
+                              description: HTML is the key of the HTML template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            json:
+                              description: JSON is the key of the JSON template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            text:
+                              description: Text is the key of the plain-text template.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set at least one of html, json, text, csp and
+                              disableCSP
+                            rule: has(self.html) || has(self.json) || has(self.text)
+                              || has(self.csp) || (has(self.disableCSP) && self.disableCSP)
+                          - message: csp and disableCSP are mutually exclusive
+                            rule: '!has(self.csp) || !has(self.disableCSP) || !self.disableCSP'
+                      required:
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set at least one page
+                        rule: has(self.block) || has(self.deny) || has(self.challenge)
+                          || has(self.challengeFailed) || has(self.rateLimited) ||
+                          has(self.error) || has(self.requestError)
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
                 required:
                 - configMapRef
                 type: object
@@ -1604,7 +1913,8 @@ spec:
                 - message: set at least one page
                   rule: has(self.block) || has(self.deny) || has(self.challenge) ||
                     has(self.challengeFailed) || has(self.rateLimited) || has(self.error)
-                    || has(self.requestError)
+                    || has(self.requestError) || (has(self.sets) && size(self.sets)
+                    > 0)
               routeDefaults:
                 description: |-
                   RouteDefaults are the route switches of every route the proxy serves

@@ -85,6 +85,14 @@ func pagesWith(block *v1alpha1.ResponsePage) *v1alpha1.ResponsePagesSpec {
 	return &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}, Block: block}
 }
 
+func setsWith(names ...string) *v1alpha1.ResponsePagesSpec {
+	sp := &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}}
+	for _, n := range names {
+		sp.Sets = append(sp.Sets, v1alpha1.ResponsePageSet{Name: n, Block: &v1alpha1.ResponsePage{HTML: "block.html"}})
+	}
+	return sp
+}
+
 func serverThreads(v intstr.IntOrString) *v1alpha1.ProxyServerSpec {
 	return &v1alpha1.ProxyServerSpec{Threads: &v}
 }
@@ -180,6 +188,27 @@ func TestSynapseProxy_ServerBoundsAreAccepted(t *testing.T) {
 	mustCreate(t, p)
 }
 
+func TestSynapseProxy_ResponsePageSetsAreAccepted(t *testing.T) {
+	p := validProxy()
+	p.Spec.ResponsePages = setsWith("strict", "a", strings.Repeat("b", 63))
+	mustCreate(t, p)
+	if got := len(p.Spec.ResponsePages.Sets); got != 3 {
+		t.Errorf("sets = %d, want 3 kept", got)
+	}
+
+	only := validProxy()
+	only.Spec.ResponsePages = setsWith("strict")
+	mustCreate(t, only)
+
+	var sixteen []string
+	for i := range 16 {
+		sixteen = append(sixteen, fmt.Sprintf("s%d", i))
+	}
+	many := validProxy()
+	many.Spec.ResponsePages = setsWith(sixteen...)
+	mustCreate(t, many)
+}
+
 func TestSynapseProxy_Rejects(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -209,6 +238,43 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 				p.Spec.ResponsePages = &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}}
 			},
 			"set at least one page"},
+		{"two response page sets with one name",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith("strict", "strict") },
+			"Duplicate value"},
+		{"a response page set name with an uppercase letter",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith("Strict") },
+			"spec.responsePages.sets[0].name"},
+		{"a response page set name with an underscore",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith("a_b") },
+			"spec.responsePages.sets[0].name"},
+		{"a 64-character response page set name",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith(strings.Repeat("a", 64)) },
+			"spec.responsePages.sets[0].name"},
+		{"17 response page sets",
+			func(p *v1alpha1.SynapseProxy) {
+				var names []string
+				for i := range 17 {
+					names = append(names, fmt.Sprintf("s%d", i))
+				}
+				p.Spec.ResponsePages = setsWith(names...)
+			},
+			"must have at most 16 items"},
+		{"a response page set with no page",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = &v1alpha1.ResponsePagesSpec{
+					ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"},
+					Sets:         []v1alpha1.ResponsePageSet{{Name: "strict"}},
+				}
+			},
+			"set at least one page"},
+		{"a response page set with an empty page",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = &v1alpha1.ResponsePagesSpec{
+					ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"},
+					Sets:         []v1alpha1.ResponsePageSet{{Name: "strict", Block: &v1alpha1.ResponsePage{}}},
+				}
+			},
+			"set at least one of html"},
 		{"a csp with a newline",
 			func(p *v1alpha1.SynapseProxy) {
 				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{CSP: "default-src 'none'\r\nSet-Cookie: a=b"})
