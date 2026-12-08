@@ -50,6 +50,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -300,7 +301,7 @@ func (r *UpstreamsResolverReconciler) rewriteServer(
 		// must do its own selection across endpoints.
 		return addr, false
 	}
-	return fmt.Sprintf("%s:%s", ip, port), true
+	return net.JoinHostPort(ip, port), true
 }
 
 // parseClusterFQDN returns (namespace, name, true) when host matches
