@@ -618,9 +618,9 @@ spec:
 
 - **Every node learns for itself.** The file is per node. A node younger than `learningSeconds` reports nothing. A new node, or one whose file was removed, starts the window again.
 - **The file lives on the node.** The operator mounts a node directory read-write at `/var/lib/synapse-baseline` and sets the file to `edge-baseline.bin` in it. The directory is `/var/lib/synapse-operator/agents/<namespace>/<name>` unless `hostPath` names another under `/var/lib/`. The operator creates it.
-- **Deleting the agent leaves the file.** To remove it, run this on each node: `rm -rf /var/lib/synapse-operator/agents/<namespace>/<name>`, or the `hostPath` you set.
+- **Deleting the agent leaves the file.** To remove it, run this on each node: `rm -rf /var/lib/synapse-operator/agents/<namespace>/<name>`. With a `hostPath`, remove only the file: `rm -f <hostPath>/edge-baseline.bin`. A `hostPath` SHOULD be a directory that only this agent uses: two agents on one node that share it write the same file.
 - **An agent of the same name resumes.** A re-created agent with the same namespace and name finds the file and carries on. Use a new name for a fresh baseline.
-- **A Synapse older than 0.8.10 learns in memory only.** After a rollback it ignores the file, and what it learns is lost at the next roll.
+- **A Synapse older than 0.8.10 has no edge baseline.** After a rollback it ignores the block and reports no new edges. The file stays on the node, and 0.8.10 resumes from it.
 - **`hostPath` is a guard against accidents, not a security boundary:** the pod is privileged. The path MUST be under `/var/lib/`, with no `.` or `..` segment, and it is allowed only with `enabled: true`.
 - **Any change to the baseline rolls the DaemonSet.** The name `edge-baseline` and the path `/var/lib/synapse-baseline` are reserved in `spec.volumes` and `spec.volumeMounts` while the baseline is on.
 
