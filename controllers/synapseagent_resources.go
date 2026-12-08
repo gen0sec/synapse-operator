@@ -165,6 +165,15 @@ func buildAgentDaemonSet(a *synapsev1alpha1.SynapseAgent, restartHash string) *a
 		volumes = append(volumes, hostPath("eve-log", dir))
 	}
 
+	if agentBaselineOn(spec) {
+		dir := agentBaseline(spec).HostPath
+		if dir == "" {
+			dir = path.Join("/var/lib/synapse-operator/agents", a.Namespace, a.Name)
+		}
+		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: agentBaselineVolume, MountPath: agentBaselineDir})
+		volumes = append(volumes, hostPath(agentBaselineVolume, dir))
+	}
+
 	// The user's, after the operator's and in spec order.
 	container.VolumeMounts = append(container.VolumeMounts, spec.VolumeMounts...)
 	volumes = append(volumes, spec.Volumes...)
