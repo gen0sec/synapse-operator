@@ -366,6 +366,27 @@ type EdgeBaselineSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=200
 	HostPath string `json:"hostPath,omitempty"`
+
+	// RemoveOnDelete removes the baseline file when the agent is deleted,
+	// from the nodes that run one of its pods at that time. A node the agent
+	// ran on earlier, and an earlier hostPath, keep their file. Unset or
+	// false leaves the file, and the agent has no finalizer. The operator
+	// needs to be allowed to use Jobs: without that, the file stays and the
+	// delete goes through with a warning. The finalizer is released by the
+	// operator only, so set this to false before turning the operator off.
+	//
+	// +optional
+	RemoveOnDelete bool `json:"removeOnDelete,omitempty"`
+
+	// CleanupTimeoutSeconds is how long a delete waits for the nodes to
+	// remove the file. A node that has not by then, a node that is not ready
+	// or gone, is skipped with a warning, and the delete goes on. Unset
+	// means 300.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=3600
+	CleanupTimeoutSeconds *int64 `json:"cleanupTimeoutSeconds,omitempty"`
 }
 
 // AgentLoggingSpec configures the agent's own logs and its EVE log.

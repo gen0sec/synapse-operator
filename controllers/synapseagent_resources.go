@@ -166,12 +166,8 @@ func buildAgentDaemonSet(a *synapsev1alpha1.SynapseAgent, restartHash string) *a
 	}
 
 	if agentBaselineOn(spec) {
-		dir := agentBaseline(spec).HostPath
-		if dir == "" {
-			dir = path.Join("/var/lib/synapse-operator/agents", a.Namespace, a.Name)
-		}
 		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: agentBaselineVolume, MountPath: agentBaselineDir})
-		volumes = append(volumes, hostPath(agentBaselineVolume, dir))
+		volumes = append(volumes, hostPath(agentBaselineVolume, agentBaselineHostDir(a)))
 	}
 
 	// The user's, after the operator's and in spec order.
@@ -271,4 +267,16 @@ func agentUpdateStrategy(spec *synapsev1alpha1.SynapseAgentSpec) appsv1.DaemonSe
 			MaxUnavailable: kptr.To(intstr.FromInt32(1)),
 		},
 	}
+}
+
+// agentBaselineRoot holds the baseline directories of the agents that set no
+// hostPath, one per namespace and name.
+const agentBaselineRoot = "/var/lib/synapse-operator/agents"
+
+// agentBaselineHostDir is the node directory of the agent's baseline file.
+func agentBaselineHostDir(a *synapsev1alpha1.SynapseAgent) string {
+	if b := agentBaseline(&a.Spec); b != nil && b.HostPath != "" {
+		return b.HostPath
+	}
+	return path.Join(agentBaselineRoot, a.Namespace, a.Name)
 }

@@ -9,13 +9,18 @@
 #   - ConfigMaps, in every namespace: read, because spec.ids.rules may take
 #     rule files from a ConfigMap of the user's choosing.
 #   - DaemonSets, in every namespace: create and patch. Whoever may do that
-#     can run a pod under any ServiceAccount of that namespace.
+#     can run a pod under any ServiceAccount of that namespace. Delete too,
+#     but only for the agent being deleted that asks for the cleanup.
 #
 # Every grant here is one the controller has been seen to use, and none is
 # missing: the tests in controllers/synapseagent_rbac_test.go run it as this
-# ServiceAccount, holding this role, and fail on either. Nothing is deleted:
-# what an agent owns goes with it through its owner references. The check
-# Jobs are deleted only to be replaced.
+# ServiceAccount, holding this role, and fail on either. The operator deletes
+# no agent. What an agent owns goes with it through its owner references,
+# except that an agent being deleted with the baseline cleanup asked for has
+# its DaemonSet deleted first. The check Jobs are deleted only to be
+# replaced, and the cleanup Jobs once the agent is released. An agent is
+# patched only to add or remove its baseline-cleanup finalizer and to record
+# the nodes the cleanup is for.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -29,6 +34,7 @@ rules:
       - get
       - list
       - watch
+      - patch
   - apiGroups:
       - synapse.gen0sec.com
     resources:
@@ -56,6 +62,9 @@ rules:
       - watch
       - create
       - patch
+      # Only for an agent that asks for its baseline file to go: its pods stop
+      # before the cleanup runs, or they write the file again.
+      - delete
   # Read: the Secret an API key is in. Written: each agent's configuration.
   # The ServiceAccount is applied like the DaemonSet.
   - apiGroups:
