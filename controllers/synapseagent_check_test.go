@@ -744,3 +744,90 @@ func TestAgent_RefusalIsCheckedAgainWhenTheSpecChanges(t *testing.T) {
 		t.Errorf("status.configCheck is %+v at generation %d", st, a.Generation)
 	}
 }
+
+func TestAgent_RecheckMountsItsOwnCandidate(t *testing.T) {
+	e := newAgentEnv(t)
+	e.withChecker(real)
+	a := e.running(withHomeNet("10.0.0.0/8"))
+
+	e.level(a, "debug")
+	e.reconcile(a)
+	first := e.onlyCheckJob()
+	e.reconcile(a) // the candidate is created once the Job has a UID
+	e.ran(first, 1, "error: nope\n")
+	e.reconcile(a)
+
+	// envtest has no garbage collector: the first candidate stays, as it
+	// does for a moment on a cluster.
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.IDS.HomeNet = []string{"192.0.2.0/24"} })
+	e.reconcile(a)
+	e.dropPods()
+	again := e.onlyCheckJob()
+	e.reconcile(a)
+	if again.Name == first.Name {
+		t.Fatalf("the re-check reuses the name %s", again.Name)
+	}
+	var mounted string
+	for _, v := range again.Spec.Template.Spec.Volumes {
+		if v.Name == "config" && v.Secret != nil {
+			mounted = v.Secret.SecretName
+		}
+	}
+	var candidate corev1.Secret
+	if !e.get(mounted, &candidate) {
+		t.Fatalf("the re-check mounts %q, which does not exist", mounted)
+	}
+	cfg := string(candidate.Data[agentConfigKey])
+	if !strings.Contains(cfg, "192.0.2.0/24") || strings.Contains(cfg, "10.0.0.0/8") {
+		t.Errorf("the re-check mounts the old candidate:\n%s", cfg)
+	}
+	if !metav1.IsControlledBy(&candidate, &again) {
+		t.Errorf("the candidate is owned by %+v", candidate.OwnerReferences)
+	}
+}
+
+func TestAgent_CandidateOfAnotherOwnerIsNotUsed(t *testing.T) {
+	foreign := func(name, ns string, owner []metav1.OwnerReference, owned string) *corev1.Secret {
+		meta := metav1.ObjectMeta{Name: name, Namespace: ns, OwnerReferences: owner}
+		if owned != "" {
+			meta.Labels = map[string]string{proxyPartLabel: proxyPartCheck, checkForLabel: owned}
+		}
+		return &corev1.Secret{ObjectMeta: meta, Data: map[string][]byte{agentConfigKey: []byte("foreign")}}
+	}
+	setup := func(t *testing.T) (*agentEnv, *synapsev1alpha1.SynapseAgent, batchv1.Job) {
+		e := newAgentEnv(t)
+		e.withChecker(real)
+		a := e.agent(withHomeNet("10.0.0.0/8"))
+		e.reconcile(a)
+		return e, a, e.onlyCheckJob()
+	}
+
+	t.Run("left by an older Job of this agent", func(t *testing.T) {
+		e, a, job := setup(t)
+		old := []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: "old-uid", Controller: kptr.To(true)}}
+		if err := e.k8s.Create(e.ctx, foreign(job.Name, e.ns, old, a.Name)); err != nil {
+			t.Fatal(err)
+		}
+		e.reconcile(a)
+		e.reconcile(a)
+		var got corev1.Secret
+		if !e.get(job.Name, &got) {
+			t.Fatal("no candidate after the old one went")
+		}
+		if strings.Contains(string(got.Data[agentConfigKey]), "foreign") || !metav1.IsControlledBy(&got, &job) {
+			t.Errorf("the stale candidate was kept: %+v", got.OwnerReferences)
+		}
+	})
+	t.Run("not ours", func(t *testing.T) {
+		e, a, job := setup(t)
+		if err := e.k8s.Create(e.ctx, foreign(job.Name, e.ns, nil, "")); err != nil {
+			t.Fatal(err)
+		}
+		e.reconcile(a)
+		e.reconcile(a)
+		var got corev1.Secret
+		if !e.get(job.Name, &got) || string(got.Data[agentConfigKey]) != "foreign" {
+			t.Error("a Secret that is not a candidate was changed or deleted")
+		}
+	})
+}

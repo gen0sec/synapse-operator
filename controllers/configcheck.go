@@ -104,8 +104,16 @@ func (in checkInput) Key() string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+// checkName names the Job and its candidate. A re-check of the same key has
+// its own name: the Job it replaces is still being deleted, with its
+// candidate, when the new one is made.
 func checkName(in checkInput) string {
-	suffix := "-chk-" + in.Key()[:8]
+	id := in.Key()
+	if in.Recheck != 0 {
+		sum := sha256.Sum256([]byte(id + "/" + strconv.FormatInt(in.Recheck, 10)))
+		id = hex.EncodeToString(sum[:])
+	}
+	suffix := "-chk-" + id[:8]
 	name := in.Owner.GetName()
 	if over := len(name) + len(suffix) - 63; over > 0 {
 		name = name[:len(name)-over]
@@ -334,8 +342,7 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 		return checkResult{}, err
 	case !metav1.IsControlledBy(live, in.Owner):
 		return checkResult{State: checkNotRun, Message: fmt.Sprintf("a Job named %s exists and the %s does not control it", live.Name, strings.ToLower(in.Kind[len("Synapse"):]))}, nil
-	case live.Annotations[checkKeyAnnotation] != in.Key(),
-		in.Recheck != 0 && live.Annotations[checkGenAnnotation] != strconv.FormatInt(in.Recheck, 10):
+	case live.Annotations[checkKeyAnnotation] != in.Key():
 		if err := c.remove(ctx, live); err != nil {
 			return checkResult{}, err
 		}
@@ -431,8 +438,24 @@ func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, comp
 		APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: types.UID(job.UID),
 		Controller: kptr.To(true), BlockOwnerDeletion: kptr.To(true),
 	}})
-	if err := c.Client.Create(ctx, companion); err != nil && !apierrors.IsAlreadyExists(err) {
+	err := c.Client.Create(ctx, companion)
+	if !apierrors.IsAlreadyExists(err) {
 		return err
+	}
+	// One that this Job does not control holds another Job's files, and the
+	// pod must not read it. An older check of this owner left it: it goes,
+	// and the next pass makes ours.
+	existing := companion.DeepCopyObject().(client.Object)
+	if err := c.Reader.Get(ctx, client.ObjectKeyFromObject(companion), existing); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if metav1.IsControlledBy(existing, job) {
+		return nil
+	}
+	ref := metav1.GetControllerOf(existing)
+	if ref != nil && ref.Kind == "Job" && existing.GetLabels()[proxyPartLabel] == proxyPartCheck &&
+		existing.GetLabels()[checkForLabel] == companion.GetLabels()[checkForLabel] {
+		return client.IgnoreNotFound(c.Client.Delete(ctx, existing, client.Preconditions{UID: kptr.To(existing.GetUID())}))
 	}
 	return nil
 }
