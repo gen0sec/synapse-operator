@@ -243,6 +243,64 @@ func (r *IngressReconciler) hostSettingConflict(m *renderModel, obj client.Objec
 func (r *IngressReconciler) routeProgrammed(m *renderModel, obj client.Object, host string, a annSettings, gatewayNS string) {
 	m.noteHostOwner(host, obj.GetNamespace())
 	r.claimHSTS(m, obj, host, a, gatewayNS)
+	r.claimResponsePages(m, obj, host, a)
+}
+
+// pageSetClaim is the response page set a host chose, and who chose it.
+type pageSetClaim struct {
+	set, from string
+}
+
+// claimResponsePages gives host the response page set obj names, if obj's
+// namespace owns the host. Only the owner may: the delegation of
+// GatewayHSTSDelegation is for hsts. A set that does not exist, or a choice of
+// a namespace that is not the owner's, leaves the host the global pages, and
+// is told to obj as a Warning. The route itself is never refused.
+func (r *IngressReconciler) claimResponsePages(m *renderModel, obj client.Object, host string, a annSettings) {
+	if a.pageSet == "" {
+		return
+	}
+	from := obj.GetNamespace() + "/" + obj.GetName()
+	if owner, ok := m.hostSettingOwner(host); ok && owner != obj.GetNamespace() {
+		if m.sayOnce("notowner\x00" + from + "\x00" + hostKey(host)) {
+			r.emit(obj, corev1.EventTypeWarning, "ResponsePageSetNotOwner",
+				"host %s belongs to namespace %s, which had it first; the response page set %q does not apply to it and the host serves the global pages",
+				host, owner, a.pageSet)
+		}
+		return
+	}
+	if m.pages.set(a.pageSet) == nil {
+		if m.sayOnce("unknown\x00" + from + "\x00" + hostKey(host)) {
+			r.emit(obj, corev1.EventTypeWarning, "ResponsePageSetUnknown",
+				"the response page set %q of host %s does not exist in spec.responsePages.sets; the host serves the global pages", a.pageSet, host)
+		}
+		return
+	}
+	have, ok := m.hostPageSet[host]
+	if !ok {
+		if m.hostPageSet == nil {
+			m.hostPageSet = map[string]pageSetClaim{}
+		}
+		m.hostPageSet[host] = pageSetClaim{set: a.pageSet, from: from}
+		return
+	}
+	if have.set == a.pageSet {
+		return
+	}
+	r.hostSettingConflict(m, obj, host, "response page sets",
+		"already has the response page set "+have.set+" from "+have.from+" (first-writer-wins)")
+}
+
+// sayOnce is true the first time it is called with key.
+func (m *renderModel) sayOnce(key string) bool {
+	if m.settingSaid[key] {
+		return false
+	}
+	if m.settingSaid == nil {
+		m.settingSaid = map[string]bool{}
+	}
+	m.settingSaid[key] = true
+	return true
 }
 
 // claimHSTS gives host the hsts policy of obj, if obj's namespace owns the

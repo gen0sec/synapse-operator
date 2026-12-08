@@ -884,6 +884,14 @@ func (r *SynapseProxyReconciler) acceptResponsePages(ctx context.Context, proxy 
 	return taken, err
 }
 
+// pagesSets is the named sets of pages, none for a nil set.
+func pagesSets(pages *responsePageSet) []responsePageSetDef {
+	if pages == nil {
+		return nil
+	}
+	return pages.Sets
+}
+
 // proxyCheckInput is what checks the proxy's candidate config. The check sees
 // that config and a stub routes file: no certificates, no sticky key, no
 // data directory.
@@ -904,6 +912,15 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 		Companion: func(m metav1.ObjectMeta) client.Object {
 			model := newRenderModel()
 			model.pages = pages
+			// The check reads the sets as a host chooses them.
+			for _, set := range pagesSets(pages) {
+				host := set.Name + ".check.invalid"
+				model.hosts[host] = map[string]*routeCfg{}
+				if model.hostPageSet == nil {
+					model.hostPageSet = map[string]pageSetClaim{}
+				}
+				model.hostPageSet[host] = pageSetClaim{set: set.Name}
+			}
 			data := pages.fileData()
 			if data == nil {
 				data = map[string]string{}

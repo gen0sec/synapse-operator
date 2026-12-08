@@ -451,7 +451,7 @@ type HSTSSpec struct {
 // ResponsePagesSpec names the ConfigMap that holds the page templates and
 // says which key serves which page.
 //
-// +kubebuilder:validation:XValidation:rule="has(self.block) || has(self.deny) || has(self.challenge) || has(self.challengeFailed) || has(self.rateLimited) || has(self.error) || has(self.requestError)",message="set at least one page"
+// +kubebuilder:validation:XValidation:rule="has(self.block) || has(self.deny) || has(self.challenge) || has(self.challengeFailed) || has(self.rateLimited) || has(self.error) || has(self.requestError) || (has(self.sets) && size(self.sets) > 0)",message="set at least one page"
 type ResponsePagesSpec struct {
 	// ConfigMapRef names the ConfigMap, in the namespace of the proxy, that
 	// holds the templates. A template is at most 256 KiB, and all of them
@@ -487,6 +487,66 @@ type ResponsePagesSpec struct {
 
 	// Error is the page of an error the proxy raises, such as a back-end
 	// that does not answer.
+	//
+	// +optional
+	Error *ResponsePage `json:"error,omitempty"`
+
+	// RequestError is the page of a request the proxy refuses as malformed.
+	//
+	// +optional
+	RequestError *ResponsePage `json:"requestError,omitempty"`
+
+	// Sets are named page sets that a host can choose with the annotation
+	// synapse.gen0sec.com/response-pages. A set reads its templates from
+	// the same ConfigMap and overrides only the pages it defines. The other
+	// pages of the host stay the pages above.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	Sets []ResponsePageSet `json:"sets,omitempty"`
+}
+
+// ResponsePageSet is a named set of pages.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.block) || has(self.deny) || has(self.challenge) || has(self.challengeFailed) || has(self.rateLimited) || has(self.error) || has(self.requestError)",message="set at least one page"
+type ResponsePageSet struct {
+	// Name is the value of the annotation that chooses the set.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Block is the page of a request the WAF blocks.
+	//
+	// +optional
+	Block *ResponsePage `json:"block,omitempty"`
+
+	// Deny is the page of a request an access rule denies.
+	//
+	// +optional
+	Deny *ResponsePage `json:"deny,omitempty"`
+
+	// Challenge is the CAPTCHA page. Its templates MUST call captcha_form()
+	// exactly once.
+	//
+	// +optional
+	Challenge *ResponsePage `json:"challenge,omitempty"`
+
+	// ChallengeFailed is the page of a failed CAPTCHA answer. Its templates
+	// MAY call captcha_form() once.
+	//
+	// +optional
+	ChallengeFailed *ResponsePage `json:"challengeFailed,omitempty"`
+
+	// RateLimited is the page of a request over a rate limit.
+	//
+	// +optional
+	RateLimited *ResponsePage `json:"rateLimited,omitempty"`
+
+	// Error is the page of an error the proxy raises.
 	//
 	// +optional
 	Error *ResponsePage `json:"error,omitempty"`

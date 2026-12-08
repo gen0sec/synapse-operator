@@ -276,7 +276,7 @@ The operator needs the `batch` `jobs` grants (get, list, watch, create, delete a
 
 ### Custom response pages
 
-`spec.responsePages` replaces the pages Synapse answers with. It names a ConfigMap in the proxy's namespace and, for each of `block`, `deny`, `challenge`, `challengeFailed`, `rateLimited`, `error` and `requestError`, the keys that hold the `html`, `json` and `text` templates. Each page MAY set `csp`, or `disableCSP: true`, but not both. These are the global pages. At least one page MUST be set, and so MUST at least one field of it.
+`spec.responsePages` replaces the pages Synapse answers with. It names a ConfigMap in the proxy's namespace and, for each of `block`, `deny`, `challenge`, `challengeFailed`, `rateLimited`, `error` and `requestError`, the keys that hold the `html`, `json` and `text` templates. Each page MAY set `csp`, or `disableCSP: true`, but not both. These are the global pages. At least one page or one set MUST be set, and so MUST at least one field of it.
 
 ```yaml
 spec:
@@ -301,6 +301,28 @@ Synapse ships reference templates in `crates/synapse-waf/templates/response_page
 - **With `spec.configCheck.policy: Off` the pages are served unchecked.** Check them by hand first, with `synapse --check-config --upstream-conf <routes file>`, against a routes file that holds the `response_pages` block.
 - **Unsetting `spec.responsePages` stops the pages.** The copy is emptied, and the routes ConfigMap loses its `page.*` keys. Keys that are not the operator's are left alone.
 - **The routes ConfigMap counts the page files** towards its size limit. When the routes, the CA files and the pages do not fit, the pages are dropped first, with a `ResponsePagesTooLarge` warning on the proxy, and Synapse serves its built-in pages. The CA files are dropped only if the routes still do not fit. A `<name>-response-pages` ConfigMap that is not the operator's is left alone while no pages are set; with pages set, it gives `NameCollision`. Older modes that render no routes ConfigMap serve no pages.
+
+#### Page sets per host
+
+`spec.responsePages.sets` lists named sets, up to 16. A set has a DNS-label `name`, unique in the list, and the same page fields as the global pages. A proxy MAY set only `sets`, with no global page. The sets read their keys from the same ConfigMap, `spec.responsePages.configMapRef`.
+
+```yaml
+spec:
+  responsePages:
+    configMapRef: {name: edge-pages}
+    block: {html: block.html}
+    sets:
+      - name: strict
+        block: {html: strict-block.html, json: strict-block.json}
+```
+
+An Ingress or an HTTPRoute picks a set with the annotation `synapse.gen0sec.com/response-pages: strict`. Synapse then serves that set on the hosts of the object.
+
+- **A set page replaces only the formats it names.** A format the set does not name, and a page it does not set, come from the global pages.
+- **Only the owner of a host picks.** The owner is the namespace that holds the host's first route, as for HSTS. A pick from another namespace is ignored, and delegation does not apply. The host keeps the global pages, and the object gets a `Warning` event with the reason `ResponsePageSetNotOwner`.
+- **An unknown set gives the host the global pages,** with a `Warning` event with the reason `ResponsePageSetUnknown`. The route is never refused.
+- **Two different picks for one host conflict.** The first one wins, and the other object gets a `HostSettingConflict` event.
+- **A set is served only after the check passed it,** like the global pages. Its files are `page.set.<set>.<page>.<html|json|txt>` in the routes ConfigMap, and they count towards its size limit. An edit of a set's file rolls no pod and leaves `upstreams.yaml` as it was. A removed set loses its files. Synapse reads the per-host reference from `upstreams.yaml`, so it needs 0.8.10, and no host reference is written on a passthrough host.
 
 ### Gateway API for a `SynapseProxy`
 

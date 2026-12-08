@@ -159,6 +159,9 @@ type annSettings struct {
 	sticky              bool
 	// hsts is what the object's hsts annotations say about its hosts.
 	hsts hstsAnn
+	// pageSet is the response page set the object chooses for its hosts, ""
+	// for none.
+	pageSet string
 	// useRegex mirrors nginx `nginx.ingress.kubernetes.io/use-regex: "true"`:
 	// the Ingress's paths are POSIX regexes, rendered as synapse `match_expr`
 	// regex routes rather than longest-prefix paths.
@@ -261,6 +264,9 @@ type renderModel struct {
 	// from the first object to ask for one (see claimHSTS).
 	hsts     *hstsPolicy
 	hostHSTS map[string]hstsClaim
+	// hostPageSet is the response page set each host chose, from the first
+	// object of its owner to ask (see claimResponsePages).
+	hostPageSet map[string]pageSetClaim
 	// hostOwner is, by hostKey, the namespace of the first object to program
 	// a route on each host; settingSaid the refusals already told.
 	hostOwner   map[string]string
@@ -1170,6 +1176,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	var s annSettings
 	s.upstreamTLS = parseUpstreamTLS(ann)
 	s.hsts = parseHSTS(ann)
+	s.pageSet = strings.TrimSpace(ann[annPrefix+"response-pages"])
 
 	// backend-protocol: HTTPS ⇒ TLS to upstream. synapse-compat key
 	// first, then nginx-compat.
@@ -1397,6 +1404,11 @@ func renderUpstreamsV2(m *renderModel) string {
 		}
 		if c, ok := m.hostHSTS[h]; ok {
 			writeHSTS(&b, "    ", c.policy)
+		}
+		if c, ok := m.hostPageSet[h]; ok && m.pages != nil {
+			if set := m.pages.set(c.set); set != nil {
+				writeHostResponsePages(&b, "    ", set)
+			}
 		}
 		paths := m.hosts[h]
 		pathKeys := make([]string, 0, len(paths))
