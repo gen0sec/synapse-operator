@@ -282,9 +282,14 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 
 	live := &batchv1.Job{}
 	err := c.Client.Get(ctx, key, live)
+	if apierrors.IsNotFound(err) {
+		res, found, cerr := c.create(ctx, job)
+		if cerr != nil || found == nil {
+			return res, cerr
+		}
+		live, err = found, nil
+	}
 	switch {
-	case apierrors.IsNotFound(err):
-		return c.create(ctx, job)
 	case err != nil:
 		return checkResult{}, err
 	case !metav1.IsControlledBy(live, in.Proxy):
@@ -293,7 +298,8 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 		if err := c.remove(ctx, live); err != nil {
 			return checkResult{}, err
 		}
-		return c.create(ctx, job)
+		res, _, err := c.create(ctx, job)
+		return res, err
 	}
 
 	pods := &corev1.PodList{}
@@ -327,23 +333,34 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 			if err := c.remove(ctx, live); err != nil {
 				return checkResult{}, err
 			}
-			return c.create(ctx, job)
+			res, _, err := c.create(ctx, job)
+			return res, err
 		}
 	}
 	return res, nil
 }
 
-func (c *jobChecker) create(ctx context.Context, job *batchv1.Job) (checkResult, error) {
-	if err := c.Client.Create(ctx, job); err != nil {
-		switch {
-		case apierrors.IsAlreadyExists(err):
-			return checkResult{State: checkPending}, nil
-		case apierrors.IsForbidden(err):
-			return checkResult{State: checkNotRun, Message: "the operator may not create check Jobs"}, nil
+// create makes the Job. When one of that name is there that the cache cannot
+// show (it lacks the labels the cache selects on), it is read from the API
+// server and returned.
+func (c *jobChecker) create(ctx context.Context, job *batchv1.Job) (checkResult, *batchv1.Job, error) {
+	err := c.Client.Create(ctx, job)
+	switch {
+	case err == nil:
+		return checkResult{State: checkPending}, nil, nil
+	case apierrors.IsAlreadyExists(err):
+		existing := &batchv1.Job{}
+		switch err := c.Reader.Get(ctx, client.ObjectKeyFromObject(job), existing); {
+		case apierrors.IsNotFound(err):
+			return checkResult{State: checkPending}, nil, nil
+		case err != nil:
+			return checkResult{}, nil, err
 		}
-		return checkResult{}, err
+		return checkResult{}, existing, nil
+	case apierrors.IsForbidden(err):
+		return checkResult{State: checkNotRun, Message: "the operator may not create check Jobs"}, nil, nil
 	}
-	return checkResult{State: checkPending}, nil
+	return checkResult{}, nil, err
 }
 
 func (c *jobChecker) remove(ctx context.Context, job *batchv1.Job) error {

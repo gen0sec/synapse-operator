@@ -113,15 +113,16 @@ type noJobsChecker struct{ Missing string }
 
 func (c noJobsChecker) Check(context.Context, checkInput) (checkResult, error) {
 	return checkResult{State: checkNotRun, Message: fmt.Sprintf(
-		"the operator is not allowed to %s jobs, so nothing runs the check; the role that allows it is in %s", c.Missing, proxyInstall)}, nil
+		"the operator is not allowed to %s jobs, so nothing runs the check; the role that allows it is in %s, then restart the operator", c.Missing, proxyInstall)}, nil
 }
 
-// CheckJobAccess names the verbs on Jobs the operator is refused, joined by
-// ", ", or returns "". The configuration check needs all of them: a controller
-// that watches Jobs stops the manager when it cannot list them.
+// CheckJobAccess names the verbs on Jobs (list, watch, create, delete, patch)
+// the operator is refused, joined by ", ", or returns "". The configuration
+// check needs all of them: a controller that watches Jobs stops the manager
+// when it cannot list them.
 func CheckJobAccess(ctx context.Context, c client.Client, namespace string) (string, error) {
 	var missing []string
-	for _, verb := range []string{"list", "watch", "create", "delete"} {
+	for _, verb := range []string{"list", "watch", "create", "delete", "patch"} {
 		review := &authorizationv1.SelfSubjectAccessReview{
 			Spec: authorizationv1.SelfSubjectAccessReviewSpec{
 				ResourceAttributes: &authorizationv1.ResourceAttributes{
@@ -130,7 +131,7 @@ func CheckJobAccess(ctx context.Context, c client.Client, namespace string) (str
 			},
 		}
 		if err := c.Create(ctx, review); err != nil {
-			return "", fmt.Errorf("whether Jobs may be %sed: %w", verb, err)
+			return "", fmt.Errorf("whether the operator may %s Jobs: %w", verb, err)
 		}
 		if !review.Status.Allowed {
 			missing = append(missing, verb)

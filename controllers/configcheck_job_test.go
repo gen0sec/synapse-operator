@@ -309,3 +309,58 @@ func TestJobChecker_IgnoresThePodOfAJobItReplaced(t *testing.T) {
 		t.Fatalf("the new Job is given the verdict %v by a pod of the old one", res.State)
 	}
 }
+
+// A Job of the check's name without the check's labels is not in the cache
+// the operator reads through: Get says it is not there, and Create says it is.
+func TestJobChecker_ASameNameJobTheCacheCannotSee(t *testing.T) {
+	e := newJobCheckerEnv(t)
+	hidden := func(name string, obj client.Object) bool {
+		j, ok := obj.(*batchv1.Job)
+		return ok && j.Labels[proxyPartLabel] != proxyPartCheck
+	}
+	e.jc.Reader = e.c
+	e.jc.Client = interceptor.NewClient(e.c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if hidden(key.Name, obj) {
+				return apierrors.NewNotFound(batchv1.Resource("jobs"), key.Name)
+			}
+			return nil
+		},
+	})
+	unlabelled := func(j *batchv1.Job) { j.Labels = nil }
+
+	t.Run("not controlled", func(t *testing.T) {
+		e.plant(func(j *batchv1.Job) { unlabelled(j); j.OwnerReferences = nil })
+		res := e.check()
+		if res.State != checkNotRun {
+			t.Fatalf("verdict is %v, want not run", res.State)
+		}
+		if !e.jobExists() {
+			t.Error("a Job the proxy does not control was deleted")
+		}
+	})
+}
+
+func TestJobChecker_AnOwnJobTheCacheCannotSeeIsReplaced(t *testing.T) {
+	e := newJobCheckerEnv(t)
+	e.jc.Reader = e.c
+	e.jc.Client = interceptor.NewClient(e.c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*batchv1.Job); ok {
+				return apierrors.NewNotFound(batchv1.Resource("jobs"), key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	e.plant(func(j *batchv1.Job) { j.Labels = nil; j.Annotations = map[string]string{checkKeyAnnotation: "other"} })
+	res := e.check()
+	if res.State != checkPending {
+		t.Fatalf("verdict is %v, want pending", res.State)
+	}
+	if got := e.job().Annotations[checkKeyAnnotation]; got != e.in.Key() {
+		t.Errorf("the Job that is there has key %q, want %q", got, e.in.Key())
+	}
+}

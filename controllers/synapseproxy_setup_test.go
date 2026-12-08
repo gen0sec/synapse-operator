@@ -136,17 +136,17 @@ func TestCheckJobAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, verb := range []string{"list", "watch", "create", "delete"} {
+		for _, verb := range []string{"list", "watch", "create", "delete", "patch"} {
 			if !strings.Contains(missing, verb) {
 				t.Errorf("%q does not name %q", missing, verb)
 			}
 		}
 	})
 
-	for _, verb := range []string{"watch", "create", "delete"} {
+	for _, verb := range []string{"watch", "create", "delete", "patch"} {
 		t.Run("only "+verb+" is missing", func(t *testing.T) {
 			var verbs []string
-			for _, v := range []string{"get", "list", "watch", "create", "delete"} {
+			for _, v := range []string{"get", "list", "watch", "create", "delete", "patch"} {
 				if v != verb {
 					verbs = append(verbs, v)
 				}

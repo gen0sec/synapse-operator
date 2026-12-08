@@ -468,7 +468,7 @@ func TestSetupProxyControllers_WithoutJobAccessChecksNothing(t *testing.T) {
 	if res.State != checkNotRun {
 		t.Fatalf("verdict is %v, want not run", res.State)
 	}
-	for _, want := range []string{"list, watch", "jobs", proxyInstall} {
+	for _, want := range []string{"list, watch", "jobs", proxyInstall, "restart the operator"} {
 		if !strings.Contains(res.Message, want) {
 			t.Errorf("message %q lacks %q", res.Message, want)
 		}

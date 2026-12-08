@@ -272,7 +272,7 @@ Whatever the policy, a refusal (exit 1) holds the configuration: `ConfigValid` i
 
 A check is valid for one image and one configuration. `status.configCheck` records which, and its result, so a finished check is not run again once its Job is gone. A newer spec replaces a check still running for an older one. An image that cannot be pulled keeps that verdict after the Job's deadline has removed its pod.
 
-The operator needs the `batch` `jobs` grants (get, list, watch, create, delete and patch, and `jobs/finalizers`) and `pods` read access, all in `config/proxy-controller/rbac.yaml`. The operator asks the API server at startup whether it may list, watch, create and delete Jobs. If it may not, it starts without watching Jobs and runs no check: policy `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. The log says which verbs are missing.
+The operator needs the `batch` `jobs` grants (get, list, watch, create, delete and patch, and `jobs/finalizers`) and `pods` read access, all in `config/proxy-controller/rbac.yaml`. The operator asks the API server at startup whether it may list, watch, create, delete and patch Jobs. If it may not, it starts without watching Jobs and runs no check: policy `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. The log says which verbs are missing. The check is made once, at startup: restart the operator after the role is fixed.
 
 ### Gateway API for a `SynapseProxy`
 
