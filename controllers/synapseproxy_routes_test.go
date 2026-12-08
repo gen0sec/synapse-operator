@@ -293,6 +293,18 @@ func TestRoutes_BackendsAreAddressedByClusterIP(t *testing.T) {
 	}
 }
 
+func TestRoutes_AnIPv6ClusterIPIsBracketed(t *testing.T) {
+	edge := testProxy("synapse-os", "edge")
+	r := newRouteReconciler(t, edge, classFor("public", edge),
+		routedIngress("shop", ptr("public"), "shop.example.com"),
+		svcWithIP("default", "app", "fd00::a", 80, ""))
+	mustReconcileRoutes(t, r, edge)
+
+	if out := upstreamsOf(t, r, edge); !strings.Contains(out, `"[fd00::a]:80"`) {
+		t.Errorf("IPv6 cluster IP not bracketed:\n%s", out)
+	}
+}
+
 func TestRoutes_RefusesOutputsItDoesNotControl(t *testing.T) {
 	edge := testProxy("synapse-os", "edge")
 	theirs := &corev1.ConfigMap{

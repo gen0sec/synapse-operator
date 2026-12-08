@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1002,7 +1003,7 @@ func (r *IngressReconciler) backendAddr(ctx context.Context, ns string, b networ
 			// port-by-number can fall back to the FQDN. Either way,
 			// no ClusterIP substitution is possible.
 			if b.Service.Port.Number != 0 {
-				return fmt.Sprintf("%s:%d", fqdn, b.Service.Port.Number), true
+				return net.JoinHostPort(fqdn, strconv.Itoa(int(b.Service.Port.Number))), true
 			}
 			return "", false
 		}
@@ -1020,12 +1021,12 @@ func (r *IngressReconciler) backendAddr(ctx context.Context, ns string, b networ
 	}
 
 	if b.Service.Port.Number != 0 {
-		return fmt.Sprintf("%s:%d", host, b.Service.Port.Number), true
+		return net.JoinHostPort(host, strconv.Itoa(int(b.Service.Port.Number))), true
 	}
 	if b.Service.Port.Name != "" {
 		for _, sp := range svc.Spec.Ports {
 			if sp.Name == b.Service.Port.Name {
-				return fmt.Sprintf("%s:%d", host, sp.Port), true
+				return net.JoinHostPort(host, strconv.Itoa(int(sp.Port))), true
 			}
 		}
 	}
