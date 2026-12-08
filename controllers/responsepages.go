@@ -225,3 +225,27 @@ func writeResponsePages(b *strings.Builder, s *responsePageSet) {
 		fmt.Fprintf(b, "    %s: %s\n", p.Name, v)
 	}
 }
+
+// size is the bytes of the files of the set; a nil set has none.
+func (s *responsePageSet) size() int {
+	if s == nil {
+		return 0
+	}
+	n := 0
+	for _, c := range s.Files {
+		n += len(c)
+	}
+	return n
+}
+
+// fileData is the files of the set as ConfigMap data; a nil set has none.
+func (s *responsePageSet) fileData() map[string]string {
+	if s == nil {
+		return nil
+	}
+	out := make(map[string]string, len(s.Files))
+	for n, c := range s.Files {
+		out[n] = string(c)
+	}
+	return out
+}
