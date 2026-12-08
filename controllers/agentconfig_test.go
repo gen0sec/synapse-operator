@@ -40,6 +40,15 @@ func withBaseline(b synapsev1alpha1.EdgeBaselineSpec) func(*synapsev1alpha1.Syna
 	}
 }
 
+func withDetections(enabled bool) func(*synapsev1alpha1.SynapseAgentSpec) {
+	return func(s *synapsev1alpha1.SynapseAgentSpec) {
+		if s.EastWest == nil {
+			s.EastWest = &synapsev1alpha1.AgentEastWestSpec{}
+		}
+		s.EastWest.Detections = &synapsev1alpha1.AgentDetectionsSpec{Enabled: &enabled}
+	}
+}
+
 func withTags(tags, exclude []string) func(*synapsev1alpha1.SynapseAgentSpec) {
 	return func(s *synapsev1alpha1.SynapseAgentSpec) {
 		s.Tags = tags
@@ -1061,6 +1070,66 @@ func TestRenderAgentConfig_ObserverConflicts(t *testing.T) {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("err = %v, want it to name %s", err, want)
 			}
+		}
+	})
+}
+
+func TestRenderAgentConfig_Detections(t *testing.T) {
+	const key = "east_west.detections.enabled"
+	t.Run("unset renders nothing", func(t *testing.T) {
+		wantAbsent(t, agentTree(t, AgentConfigInput{Agent: agentForConfig()}), "east_west")
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(func(s *synapsev1alpha1.SynapseAgentSpec) {
+			s.EastWest = &synapsev1alpha1.AgentEastWestSpec{Detections: &synapsev1alpha1.AgentDetectionsSpec{}}
+		})})
+		wantAbsent(t, tree, "east_west")
+	})
+	t.Run("true and false each render", func(t *testing.T) {
+		for _, v := range []bool{true, false} {
+			wantAt(t, agentTree(t, AgentConfigInput{Agent: agentForConfig(withDetections(v))}), key, v)
+		}
+	})
+	t.Run("it renders beside the baseline", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}), withDetections(false))})
+		wantAt(t, tree, key, false)
+		wantAt(t, tree, "east_west.baseline.enabled", true)
+	})
+	t.Run("a raw key passes through while the field is unset", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(agentRawConfig(`{"east_west": {"detections": {"enabled": false}}}`))})
+		wantAt(t, tree, key, false)
+	})
+	t.Run("a raw key beside the field is refused, whatever the field says", func(t *testing.T) {
+		for _, v := range []bool{true, false} {
+			_, err := RenderAgentConfig(AgentConfigInput{Agent: agentForConfig(
+				withDetections(v), agentRawConfig(`{"east_west": {"detections": {"enabled": true}}}`))})
+			if err == nil {
+				t.Fatalf("enabled=%v: the raw key was accepted", v)
+			}
+			if !strings.Contains(err.Error(), "spec.config.east_west.detections.enabled") || !strings.Contains(err.Error(), "spec.eastWest.detections") {
+				t.Errorf("err = %v, want it to name the key and spec.eastWest.detections", err)
+			}
+		}
+	})
+	t.Run("a raw rules block passes through beside the field", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(
+			withDetections(true), agentRawConfig(`{"east_west": {"detections": {"rules": {"lm-new-ssh": {"enabled": false}}}}}`))})
+		wantAt(t, tree, key, true)
+		wantAt(t, tree, "east_west.detections.rules.lm-new-ssh.enabled", false)
+	})
+	// Synapse applies east_west.detections.enabled on a config reload
+	// without a restart, so it is in the hot set.
+	t.Run("it is hot: Hash moves and RestartHash does not", func(t *testing.T) {
+		base := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig()})
+		on := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withDetections(true))})
+		off := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withDetections(false))})
+		if on.Hash == base.Hash || on.Hash == off.Hash {
+			t.Error("Hash did not change")
+		}
+		if on.RestartHash != base.RestartHash || off.RestartHash != base.RestartHash {
+			t.Error("RestartHash changed on a hot-reloadable field")
+		}
+		other := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withDetections(true), agentRawConfig(`{"east_west": {"detections": {"rules": {"lm-new-ssh": {"enabled": false}}}}}`))})
+		if other.RestartHash == on.RestartHash {
+			t.Error("a rules change did not move RestartHash")
 		}
 	})
 }

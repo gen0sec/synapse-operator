@@ -693,7 +693,7 @@ The two `policy_edges` defaults apply only when `spec.platform.policyEdges.enabl
 
 Keys with a typed field are refused in `spec.config`: `platform.identity.enabled`, `platform.identity.cluster`, `platform.policy_edges.enabled` (when `spec.platform.policyEdges.enabled` is set) and the `observe_*` keys the preset or a typed field writes.
 
-**Detections.** Synapse 0.8.10 runs a built-in lateral-movement rule pack by default. Its twelve rules only log. Nine of them stay silent without `east_west.baseline`. To turn the pack off, set `spec.config.east_west.detections.enabled: false`.
+**Detections.** Synapse 0.8.10 runs a built-in lateral-movement rule pack by default. Its twelve rules only log. Nine of them stay silent without `east_west.baseline`. To turn the pack off, set `spec.eastWest.detections.enabled: false`. With the field set, `east_west.detections.enabled` in `spec.config` is refused; with it unset, the key passes through as before. Synapse applies a change without a restart, so it does not roll the pods. The other `east_west.detections` keys stay in `spec.config`.
 
 **Checking it.** Two advisory conditions say whether the setup is sound. Neither touches `Ready`, and neither looks at what Synapse does at run time. Both are absent unless `spec.platform.identity.enabled` is `true`. See Status for the reasons.
 

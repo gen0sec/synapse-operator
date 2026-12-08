@@ -1130,6 +1130,19 @@ spec:
                       rule: '!has(self.hostPath) || (self.hostPath.matches(''^/var/lib/[^/]+(/[^/]+)*$'')
                         && !self.hostPath.split(''/'').exists(s, s == ''.'' || s ==
                         ''..''))'
+                  detections:
+                    description: |-
+                      Detections switches the lateral-movement rules that Synapse 0.8.10 runs
+                      by default. With enabled set, east_west.detections.enabled in
+                      spec.config is refused. Synapse applies a change without a restart.
+                    properties:
+                      enabled:
+                        description: |-
+                          Enabled turns the built-in lateral-movement rules on or off. Unset
+                          leaves Synapse's default, which is on, and the operator does not own
+                          the key.
+                        type: boolean
+                    type: object
                 type: object
               excludeTags:
                 description: ExcludeTags drop the rules with a matching tag. Same

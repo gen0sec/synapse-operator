@@ -315,6 +315,23 @@ type AgentEastWestSpec struct {
 	//
 	// +optional
 	Baseline *EdgeBaselineSpec `json:"baseline,omitempty"`
+
+	// Detections switches the lateral-movement rules that Synapse 0.8.10 runs
+	// by default. With enabled set, east_west.detections.enabled in
+	// spec.config is refused. Synapse applies a change without a restart.
+	//
+	// +optional
+	Detections *AgentDetectionsSpec `json:"detections,omitempty"`
+}
+
+// AgentDetectionsSpec configures the lateral-movement rules.
+type AgentDetectionsSpec struct {
+	// Enabled turns the built-in lateral-movement rules on or off. Unset
+	// leaves Synapse's default, which is on, and the operator does not own
+	// the key.
+	//
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
 // EdgeBaselineSpec configures the learned edge baseline.
