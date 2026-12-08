@@ -253,6 +253,10 @@ type renderModel struct {
 	caErr error
 	// defaultTLS is the proxy-wide `upstream_tls`.
 	defaultTLS *upstreamTLSCfg
+	// pages is the proxy-wide `response_pages`, nil for none; pageBytes is
+	// the size of its files, which are written beside the routes file.
+	pages     *responsePageSet
+	pageBytes int
 	// hsts is the proxy-wide `hsts`; hostHSTS is the policy of each host,
 	// from the first object to ask for one (see claimHSTS).
 	hsts     *hstsPolicy
@@ -1349,6 +1353,9 @@ func renderUpstreamsV2(m *renderModel) string {
 	if t := m.defaultTLS; t != nil {
 		b.WriteString("upstream_tls:\n")
 		writeUpstreamTLSFields(&b, "  ", t)
+	}
+	if m.pages != nil {
+		writeResponsePages(&b, m.pages)
 	}
 
 	// Stable iteration: terminate hosts first (sorted), then passthrough

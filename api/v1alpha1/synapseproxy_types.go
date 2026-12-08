@@ -201,6 +201,14 @@ type SynapseProxySpec struct {
 	// +optional
 	RouteDefaults *RouteDefaultsSpec `json:"routeDefaults,omitempty"`
 
+	// ResponsePages replaces the pages Synapse sends for a block, a
+	// challenge, a rate limit and an error, for every host. The templates
+	// come from a ConfigMap; the operator checks them with the proxy's own
+	// image before the proxy serves them. It takes Synapse 0.8.10 or newer.
+	//
+	// +optional
+	ResponsePages *ResponsePagesSpec `json:"responsePages,omitempty"`
+
 	// HostOwnership decides who owns a host name among the namespaces whose
 	// Ingresses this proxy serves. With Namespace, a host goes to the
 	// namespace whose Ingress named it first, and another namespace's use of
@@ -438,6 +446,98 @@ type HSTSSpec struct {
 	//
 	// +optional
 	Preload bool `json:"preload,omitempty"`
+}
+
+// ResponsePagesSpec names the ConfigMap that holds the page templates and
+// says which key serves which page.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.block) || has(self.deny) || has(self.challenge) || has(self.challengeFailed) || has(self.rateLimited) || has(self.error) || has(self.requestError)",message="set at least one page"
+type ResponsePagesSpec struct {
+	// ConfigMapRef names the ConfigMap, in the namespace of the proxy, that
+	// holds the templates. A template is at most 256 KiB, and all of them
+	// together at most 256 KiB.
+	ConfigMapRef ObjectNameReference `json:"configMapRef"`
+
+	// Block is the page of a request the WAF blocks.
+	//
+	// +optional
+	Block *ResponsePage `json:"block,omitempty"`
+
+	// Deny is the page of a request an access rule denies.
+	//
+	// +optional
+	Deny *ResponsePage `json:"deny,omitempty"`
+
+	// Challenge is the CAPTCHA page. Its templates MUST call captcha_form()
+	// exactly once.
+	//
+	// +optional
+	Challenge *ResponsePage `json:"challenge,omitempty"`
+
+	// ChallengeFailed is the page of a failed CAPTCHA answer. Its templates
+	// MAY call captcha_form() once.
+	//
+	// +optional
+	ChallengeFailed *ResponsePage `json:"challengeFailed,omitempty"`
+
+	// RateLimited is the page of a request over a rate limit.
+	//
+	// +optional
+	RateLimited *ResponsePage `json:"rateLimited,omitempty"`
+
+	// Error is the page of an error the proxy raises, such as a back-end
+	// that does not answer.
+	//
+	// +optional
+	Error *ResponsePage `json:"error,omitempty"`
+
+	// RequestError is the page of a request the proxy refuses as malformed.
+	//
+	// +optional
+	RequestError *ResponsePage `json:"requestError,omitempty"`
+}
+
+// ResponsePage is one page. A format with no key is served from Synapse's
+// built-in page.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.html) || has(self.json) || has(self.text) || has(self.csp) || (has(self.disableCSP) && self.disableCSP)",message="set at least one of html, json, text, csp and disableCSP"
+// +kubebuilder:validation:XValidation:rule="!has(self.csp) || !has(self.disableCSP) || !self.disableCSP",message="csp and disableCSP are mutually exclusive"
+type ResponsePage struct {
+	// HTML is the key of the HTML template.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	HTML string `json:"html,omitempty"`
+
+	// JSON is the key of the JSON template.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	JSON string `json:"json,omitempty"`
+
+	// Text is the key of the plain-text template.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Text string `json:"text,omitempty"`
+
+	// CSP is the Content-Security-Policy of the page, in place of Synapse's
+	// own. {nonce} stands for the page's nonce. It is printable ASCII, at
+	// most 4096 bytes.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	// +kubebuilder:validation:Pattern=`^[ -~]+$`
+	CSP string `json:"csp,omitempty"`
+
+	// DisableCSP sends no Content-Security-Policy on the page.
+	//
+	// +optional
+	DisableCSP bool `json:"disableCSP,omitempty"`
 }
 
 // CASecretReference names one key of a Secret in the same namespace that

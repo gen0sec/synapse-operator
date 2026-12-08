@@ -22,6 +22,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -68,6 +69,10 @@ const proxyAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
 
 // proxySnippetConfigMapIndex is the same for the ConfigMaps of spec.snippet.
 const proxySnippetConfigMapIndex = "spec.snippet.configMapRef.name"
+
+// proxyResponsePagesConfigMapIndex finds the proxies that read a ConfigMap as
+// their response pages.
+const proxyResponsePagesConfigMapIndex = "spec.responsePages.configMapRef.name"
 
 // collisionRetry is how often an object that is in the way is looked at
 // again. Nothing watches objects the proxy does not own.
@@ -175,6 +180,15 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return o, nil
 	}
 
+	pages, reason, message, err := resolveResponsePages(ctx, r.ruleReader(), proxy)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
 	cfg, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxy, APIKey: apiKey,
 		AccessSnippetFiles: agentRuleFileNames(access), FlowSnippetFiles: agentRuleFileNames(flow)})
 	if len(errs) > 0 {
@@ -218,8 +232,16 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		buildProxyService(proxy),
 		buildProxyDeployment(proxy, secret.Name),
 	}
+	toCheck := objects
+	if pages != nil {
+		name := proxyResponsePagesName(proxy)
+		toCheck = append(slices.Clone(objects), &corev1.ConfigMap{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name},
+		})
+	}
 	// All of them, before any is written: half a proxy is worse than none.
-	for _, obj := range objects {
+	for _, obj := range toCheck {
 		if inTheWay, err := r.inTheWay(ctx, proxy, obj); err != nil {
 			return nil, err
 		} else if inTheWay != "" {
@@ -233,14 +255,36 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 	if err := r.apply(ctx, secret); err != nil {
 		return nil, fmt.Errorf("apply %T %s: %w", secret, secret.GetName(), err)
 	}
-	if held, err := r.checkConfig(ctx, proxy, o, cfg.Hash, secret.Name, apiKey); err != nil {
+	held, checked, err := r.checkConfig(ctx, proxy, o, cfg.Hash, secret.Name, apiKey, pages)
+	if err != nil {
 		return nil, err
-	} else if held {
+	}
+	if held {
 		return o, nil
 	}
+	// Taking the pages away needs no check and no rollout.
+	if pages == nil {
+		if collided, err := r.acceptOrCollide(ctx, proxy, o, nil); err != nil {
+			return nil, err
+		} else if collided {
+			return o, nil
+		}
+	}
+	mayRunOtherImage := false
+	if pages != nil && checked {
+		var err error
+		if mayRunOtherImage, err = r.mayRunOtherImage(ctx, proxy, objects[3].(*appsv1.Deployment)); err != nil {
+			return nil, err
+		}
+	}
+	var appliedGeneration int64
 	for _, obj := range objects[1:] {
-		if err := r.apply(ctx, obj); err != nil {
+		applied, err := applyObject(ctx, r.Client, proxyFieldOwner, obj)
+		if err != nil {
 			return nil, fmt.Errorf("apply %T %s: %w", obj, obj.GetName(), err)
+		}
+		if _, ok := obj.(*appsv1.Deployment); ok {
+			appliedGeneration = applied.GetGeneration()
 		}
 	}
 	if err := r.pruneConfigSecrets(ctx, proxy, secret.Name); err != nil {
@@ -252,6 +296,25 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return nil, err
 	}
 	reason, message = rolloutState(&deploy)
+	// A set is accepted only for the content the check passed. An older
+	// Synapse refuses a routes file that has response_pages, so while pods
+	// may still run another image than the one that checked it, the set
+	// waits for the rollout. The cache may still show the roll before this
+	// apply, which is why its generation must reach the applied one.
+	if pages != nil && checked {
+		if mayRunOtherImage && (deploy.Generation < appliedGeneration || reason != ReasonApplied) {
+			if o.requeue == 0 || o.requeue > checkNotRunRetry {
+				o.requeue = checkNotRunRetry
+			}
+		} else if collided, err := r.acceptOrCollide(ctx, proxy, o, pages); err != nil {
+			return nil, err
+		} else if collided {
+			return o, nil
+		}
+	}
+	if deploy.Generation < appliedGeneration && reason == ReasonApplied {
+		reason, message = ReasonRollingOut, "waiting for the Deployment to be observed"
+	}
 	if reason == ReasonApplied {
 		o.ready = metav1.Condition{Type: ConditionReady, Status: metav1.ConditionTrue, Reason: reason, Message: message}
 	} else {
@@ -634,6 +697,17 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseProxy{}, proxyResponsePagesConfigMapIndex,
+		func(obj client.Object) []string {
+			rp := obj.(*synapsev1alpha1.SynapseProxy).Spec.ResponsePages
+			if rp == nil {
+				return nil
+			}
+			return []string{rp.ConfigMapRef.Name}
+		})
+	if err != nil {
+		return err
+	}
 	// The Secret an API key comes from is the user's, not the proxy's, so it
 	// is found through the index rather than through ownership.
 	readers := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, secret client.Object) []reconcile.Request {
@@ -667,6 +741,20 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 
+	pageReaders := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, cm client.Object) []reconcile.Request {
+		var proxies synapsev1alpha1.SynapseProxyList
+		if err := r.List(ctx, &proxies, client.InNamespace(cm.GetNamespace()),
+			client.MatchingFields{proxyResponsePagesConfigMapIndex: cm.GetName()}); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "list SynapseProxies reading response pages")
+			return nil
+		}
+		reqs := make([]reconcile.Request, 0, len(proxies.Items))
+		for i := range proxies.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&proxies.Items[i])})
+		}
+		return reqs
+	})
+
 	b := ctrl.NewControllerManagedBy(mgr).
 		// Named explicitly: the route controller is also `For` this kind.
 		Named("synapse-proxy").
@@ -681,6 +769,7 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Watches(&corev1.Secret{}, readers).
 		Watches(&corev1.ConfigMap{}, snippetReaders, builder.OnlyMetadata).
+		Watches(&corev1.ConfigMap{}, pageReaders, builder.OnlyMetadata).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.stickyKeyOwner))
 	// A watch on Jobs the operator may not list stops the manager.
 	if !r.NoJobs {
@@ -691,16 +780,18 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // checkConfig has Synapse check the candidate configuration. It reports
 // whether the config is held back: the outcome then says why, and the
-// running Deployment stays as it is.
-func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, hash, secretName, apiKey string) (bool, error) {
+// running Deployment stays as it is. checked is true when the response pages
+// of the candidate are cleared: they passed the check, or there is none to
+// run because the policy is Off or the controller has no checker.
+func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, hash, secretName, apiKey string, pages *responsePageSet) (held, checked bool, err error) {
 	if r.Checker == nil {
-		return false, nil
+		return false, true, nil
 	}
 	policy := checkPolicy(proxy.Spec.ConfigCheck)
-	d, err := decideCheck(ctx, r.Checker, proxyCheckInput(proxy, secretName, hash, apiKey, policy), proxy.Status.ConfigCheck,
+	d, err := decideCheck(ctx, r.Checker, proxyCheckInput(proxy, secretName, hash, apiKey, policy, pages), proxy.Status.ConfigCheck,
 		meta.FindStatusCondition(proxy.Status.Conditions, ConditionConfigValid))
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	o.recordCheck, o.configCheck = d.Record, d.Status
 	if d.Invalid {
@@ -715,16 +806,94 @@ func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapse
 	}
 	if d.Held {
 		o.configHash = ""
+		return true, false, nil
 	}
-	return d.Held, nil
+	verdict := d.Status
+	if verdict == nil {
+		verdict = proxy.Status.ConfigCheck
+	}
+	return false, policy == synapsev1alpha1.ConfigCheckOff || (verdict != nil && verdict.Result == synapsev1alpha1.ConfigCheckPassed), nil
+}
+
+// mayRunOtherImage says whether pods may still run an image other than the one
+// the check used: the Deployment is about to change image, or a ReplicaSet
+// with pods runs another.
+func (r *SynapseProxyReconciler) mayRunOtherImage(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, want *appsv1.Deployment) (bool, error) {
+	image := want.Spec.Template.Spec.Containers[0].Image
+	var current appsv1.Deployment
+	if err := r.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err == nil {
+		if cs := current.Spec.Template.Spec.Containers; len(cs) > 0 && cs[0].Image != image {
+			return true, nil
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	var replicaSets appsv1.ReplicaSetList
+	if err := r.List(ctx, &replicaSets, client.InNamespace(proxy.Namespace), client.MatchingLabels(proxySelector(proxy))); err != nil {
+		return false, err
+	}
+	for i := range replicaSets.Items {
+		rs := &replicaSets.Items[i]
+		if cs := rs.Spec.Template.Spec.Containers; rs.Status.Replicas > 0 && len(cs) > 0 && cs[0].Image != image {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// acceptOrCollide accepts the set, or reports the object that is in the way.
+func (r *SynapseProxyReconciler) acceptOrCollide(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, set *responsePageSet) (collided bool, err error) {
+	message, err := r.acceptResponsePages(ctx, proxy, set)
+	if err != nil || message == "" {
+		return false, err
+	}
+	o.notReady(ReasonNameCollision, message)
+	o.requeue = collisionRetry
+	return true, nil
+}
+
+// acceptResponsePages writes the set that passed the check to the copy the
+// routes controller reads. A nil set empties a copy that exists. A non-empty
+// message says the name is taken by an object that is not the proxy's.
+func (r *SynapseProxyReconciler) acceptResponsePages(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, set *responsePageSet) (string, error) {
+	name := proxyResponsePagesName(proxy)
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: name.Namespace, Name: name.Name}}
+	data := emptyResponsePagesData()
+	if set != nil {
+		data = set.acceptedData()
+	} else {
+		// With no pages the name is the user's to use.
+		var existing corev1.ConfigMap
+		if err := r.Get(ctx, name, &existing); err != nil {
+			return "", client.IgnoreNotFound(err)
+		}
+		if !metav1.IsControlledBy(&existing, proxy) {
+			return "", nil
+		}
+	}
+	var taken string
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+		if !cm.CreationTimestamp.IsZero() && !metav1.IsControlledBy(cm, proxy) {
+			taken = fmt.Sprintf("ConfigMap %q already exists and does not belong to this SynapseProxy", name.Name)
+			return nil
+		}
+		cm.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(proxy, synapsev1alpha1.GroupVersion.WithKind("SynapseProxy"))}
+		cm.Data = data
+		return nil
+	})
+	return taken, err
 }
 
 // proxyCheckInput is what checks the proxy's candidate config. The check sees
 // that config and a stub routes file: no certificates, no sticky key, no
 // data directory.
-func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey string, policy synapsev1alpha1.ConfigCheckPolicy) checkInput {
+func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey string, policy synapsev1alpha1.ConfigCheckPolicy, pages *responsePageSet) checkInput {
+	if pages != nil {
+		hash += ":" + pages.Hash()
+	}
 	return checkInput{
 		Owner: p, Kind: "SynapseProxy", Image: p.Spec.Image, ConfigHash: hash, APIKey: apiKey, Policy: policy,
+		RetryNotRun:      pages != nil,
 		ImagePullSecrets: p.Spec.ImagePullSecrets, NodeSelector: p.Spec.NodeSelector,
 		Tolerations: p.Spec.Tolerations, Affinity: p.Spec.Affinity,
 		Args: []string{"--config", path.Join(proxyConfigDir, proxyConfigKey), "--check-config"},
@@ -733,7 +902,14 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 		}}},
 		Mounts: []corev1.VolumeMount{{Name: "config", MountPath: proxyConfigDir, ReadOnly: true}},
 		Companion: func(m metav1.ObjectMeta) client.Object {
-			return &corev1.ConfigMap{ObjectMeta: m, Data: map[string]string{UpstreamsKey: renderUpstreamsV2(newRenderModel())}}
+			model := newRenderModel()
+			model.pages = pages
+			data := pages.fileData()
+			if data == nil {
+				data = map[string]string{}
+			}
+			data[UpstreamsKey] = renderUpstreamsV2(model)
+			return &corev1.ConfigMap{ObjectMeta: m, Data: data}
 		},
 		CompanionVolume: "upstreams", CompanionMountPath: path.Dir(proxyUpstreamsFile),
 	}

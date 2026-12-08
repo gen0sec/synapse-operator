@@ -81,6 +81,10 @@ func validProxy() *v1alpha1.SynapseProxy {
 	}
 }
 
+func pagesWith(block *v1alpha1.ResponsePage) *v1alpha1.ResponsePagesSpec {
+	return &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}, Block: block}
+}
+
 func serverThreads(v intstr.IntOrString) *v1alpha1.ProxyServerSpec {
 	return &v1alpha1.ProxyServerSpec{Threads: &v}
 }
@@ -197,6 +201,34 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"a double star tag",
 			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"web**"} },
 			"spec.tags"},
+		{"an empty response page",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{}) },
+			"set at least one of html"},
+		{"a response page set with no page",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}}
+			},
+			"set at least one page"},
+		{"a csp with a newline",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{CSP: "default-src 'none'\r\nSet-Cookie: a=b"})
+			},
+			"spec.responsePages.block.csp"},
+		{"a csp of 4097 bytes",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{CSP: strings.Repeat("a", 4097)})
+			},
+			"spec.responsePages.block.csp"},
+		{"both csp and disableCSP",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{CSP: "default-src 'none'", DisableCSP: true})
+			},
+			"mutually exclusive"},
+		{"a 254-character template key",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{HTML: strings.Repeat("k", 254)})
+			},
+			"spec.responsePages.block.html"},
 		{"a 65-character tag",
 			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{strings.Repeat("a", 65)} },
 			"spec.tags"},
@@ -847,6 +879,34 @@ func TestSynapseProxy_RejectsSnippet(t *testing.T) {
 			if strings.Contains(err.Error(), "evaluating rule") {
 				t.Errorf("rejected by a CEL evaluation error, not by the rule:\n%v", err)
 			}
+		})
+	}
+}
+
+func TestSynapseProxy_ResponsePages(t *testing.T) {
+	cases := map[string]*v1alpha1.ResponsePagesSpec{
+		"a template key":       pagesWith(&v1alpha1.ResponsePage{HTML: "block.html"}),
+		"a 253-character key":  pagesWith(&v1alpha1.ResponsePage{Text: strings.Repeat("k", 253)}),
+		"a csp alone":          pagesWith(&v1alpha1.ResponsePage{CSP: "default-src 'none'; script-src 'nonce-{nonce}'"}),
+		"a csp of 4096 bytes":  pagesWith(&v1alpha1.ResponsePage{CSP: strings.Repeat("a", 4096)}),
+		"disableCSP alone":     pagesWith(&v1alpha1.ResponsePage{DisableCSP: true}),
+		"a page with all keys": pagesWith(&v1alpha1.ResponsePage{HTML: "a", JSON: "b", Text: "c", CSP: "default-src 'none'"}),
+		"every page": {
+			ConfigMapRef:    v1alpha1.ObjectNameReference{Name: "pages"},
+			Block:           &v1alpha1.ResponsePage{HTML: "a"},
+			Deny:            &v1alpha1.ResponsePage{HTML: "a"},
+			Challenge:       &v1alpha1.ResponsePage{HTML: "a"},
+			ChallengeFailed: &v1alpha1.ResponsePage{HTML: "a"},
+			RateLimited:     &v1alpha1.ResponsePage{HTML: "a"},
+			Error:           &v1alpha1.ResponsePage{HTML: "a"},
+			RequestError:    &v1alpha1.ResponsePage{HTML: "a"},
+		},
+	}
+	for name, rp := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.ResponsePages = rp
+			mustCreate(t, p)
 		})
 	}
 }
