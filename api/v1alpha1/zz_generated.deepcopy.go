@@ -987,6 +987,11 @@ func (in *SynapseProxySpec) DeepCopyInto(out *SynapseProxySpec) {
 		*out = new(LoggingSpec)
 		**out = **in
 	}
+	if in.ConfigCheck != nil {
+		in, out := &in.ConfigCheck, &out.ConfigCheck
+		*out = new(ConfigCheckSpec)
+		**out = **in
+	}
 	if in.Platform != nil {
 		in, out := &in.Platform, &out.Platform
 		*out = new(PlatformSpec)
@@ -1034,6 +1039,11 @@ func (in *SynapseProxyStatus) DeepCopyInto(out *SynapseProxyStatus) {
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
+	}
+	if in.ConfigCheck != nil {
+		in, out := &in.ConfigCheck, &out.ConfigCheck
+		*out = new(ConfigCheckStatus)
+		**out = **in
 	}
 	if in.Addresses != nil {
 		in, out := &in.Addresses, &out.Addresses

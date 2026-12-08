@@ -10,6 +10,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -340,6 +341,16 @@ func main() {
 	}
 
 	if proxyController {
+		// The check Jobs are the only Jobs the operator cares about: a cache
+		// of every Job in the cluster would be a cost for nothing.
+		if mgrOptions.Cache.ByObject == nil {
+			mgrOptions.Cache.ByObject = map[client.Object]cache.ByObject{}
+		}
+		if _, set := mgrOptions.Cache.ByObject[&batchv1.Job{}]; !set {
+			mgrOptions.Cache.ByObject[&batchv1.Job{}] = cache.ByObject{
+				Label: labels.SelectorFromSet(labels.Set{"synapse.gen0sec.com/part": "check"}),
+			}
+		}
 		// Before the manager: one that cannot read SynapseProxy resources
 		// would wait for them forever and start nothing.
 		cl, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})

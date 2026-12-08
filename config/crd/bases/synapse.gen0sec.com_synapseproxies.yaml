@@ -994,6 +994,23 @@ spec:
                   the operator itself sets is refused, not overridden.
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              configCheck:
+                description: |-
+                  ConfigCheck sets whether Synapse checks a configuration before the
+                  running pods are given it. Unset is IfPossible.
+                properties:
+                  policy:
+                    default: IfPossible
+                    description: |-
+                      Policy is IfPossible, Required or Off. The check runs `synapse
+                      --check-config` in a Job with spec.image, so that the verdict is the
+                      one the pods would reach.
+                    enum:
+                    - IfPossible
+                    - Required
+                    - "Off"
+                    type: string
+                type: object
               excludeTags:
                 description: ExcludeTags drop the rules with a matching tag. Same
                   syntax as tags.
@@ -1780,6 +1797,27 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              configCheck:
+                description: |-
+                  ConfigCheck is the last finished configuration check. It is not set
+                  while the check is off.
+                properties:
+                  hash:
+                    description: |-
+                      Hash identifies what was checked: the image and the configuration. A
+                      result holds only for it.
+                    type: string
+                  result:
+                    description: Result is what the check concluded.
+                    enum:
+                    - Passed
+                    - Failed
+                    - NotRun
+                    type: string
+                required:
+                - hash
+                - result
+                type: object
               configHash:
                 description: |-
                   ConfigHash identifies the rendered configuration the pods are meant to

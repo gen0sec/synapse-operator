@@ -17,6 +17,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -571,6 +572,8 @@ func (s *proxyStory) run() bool {
 		}
 	})
 
+	s.playKubelet()
+
 	first := ""
 	if !s.wait("the proxy's objects are written, and both controllers have said so", func() string {
 		var reason string
@@ -706,6 +709,39 @@ func (s *proxyStory) run() bool {
 		}
 		return ""
 	})
+}
+
+// playKubelet runs the pod of every configuration check to the end, with
+// exit 0: a test API server has no node, and no Job controller either.
+func (s *proxyStory) playKubelet() {
+	ctx, cancel := context.WithCancel(s.ctx)
+	done := make(chan struct{})
+	s.t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+			var jobs batchv1.JobList
+			if err := s.k8s.List(ctx, &jobs, client.InNamespace(s.ns), client.MatchingLabels{proxyPartLabel: proxyPartCheck}); err != nil {
+				continue
+			}
+			for _, job := range jobs.Items {
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "synapse", Image: "example.test/synapse:1.0.0"}}},
+				}
+				if err := s.k8s.Create(ctx, pod); err != nil {
+					continue
+				}
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "synapse",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}
+				_ = s.k8s.Status().Update(ctx, pod)
+			}
+		}
+	}()
 }
 
 func newProxyStory(t *testing.T, admin client.Client, operator *asked) *proxyStory {

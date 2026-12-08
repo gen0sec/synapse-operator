@@ -55,15 +55,22 @@ func SetupProxyControllers(ctx context.Context, mgr ctrl.Manager, clusterDomain,
 	if err := routes.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("route controller: %w", err)
 	}
-	proxies := &SynapseProxyReconciler{
-		Client:     mgr.GetClient(),
-		Recorder:   mgr.GetEventRecorderFor("synapse-proxy"),
-		RuleReader: mgr.GetAPIReader(),
-	}
+	proxies := newProxyReconciler(mgr)
 	if err := proxies.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("proxy controller: %w", err)
 	}
 	return nil
+}
+
+// newProxyReconciler is the proxy controller as the operator runs it, with
+// the configuration check on.
+func newProxyReconciler(mgr ctrl.Manager) *SynapseProxyReconciler {
+	return &SynapseProxyReconciler{
+		Client:     mgr.GetClient(),
+		Recorder:   mgr.GetEventRecorderFor("synapse-proxy"),
+		RuleReader: mgr.GetAPIReader(),
+		Checker:    &jobChecker{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()},
+	}
 }
 
 // CheckProxyAccess says why the SynapseProxy controllers cannot run as

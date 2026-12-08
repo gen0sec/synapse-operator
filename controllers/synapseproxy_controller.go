@@ -9,6 +9,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -48,6 +49,13 @@ const (
 	ReasonStickyKeyUnusable        = "StickyKeyUnusable"
 	ReasonRollingOut               = "RollingOut"
 	ReasonProgressDeadlineExceeded = "ProgressDeadlineExceeded"
+
+	// What the configuration check says about the config. Not run is
+	// reported as an event and, under policy Required, as a condition.
+	ReasonCheckConfigFailed   = "CheckConfigFailed"
+	ReasonCheckPending        = "CheckPending"
+	ReasonCheckConfigNotRun   = "CheckConfigNotRun"
+	ReasonCheckImageNotPulled = "CheckImageNotPulled"
 )
 
 // proxyFieldOwner is the field manager the proxy's objects are applied as.
@@ -89,6 +97,9 @@ type SynapseProxyReconciler struct {
 	// and not the proxy's, so they are read live and not cached whole. Nil
 	// means Client.
 	RuleReader client.Reader
+	// Checker has Synapse check a configuration before it is applied. Nil
+	// means no check.
+	Checker Checker
 }
 
 // proxyOutcome is what one reconcile concluded, to be written to status.
@@ -97,6 +108,10 @@ type proxyOutcome struct {
 	ready       metav1.Condition
 	configHash  string
 	requeue     time.Duration
+	// recordCheck says that configCheck, which may be nil, replaces
+	// status.configCheck.
+	recordCheck bool
+	configCheck *synapsev1alpha1.ConfigCheckStatus
 }
 
 func (o *proxyOutcome) invalid(reason, message string) {
@@ -210,7 +225,17 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 			return o, nil
 		}
 	}
-	for _, obj := range objects {
+	// The check reads the candidate config from its Secret, so that goes
+	// first. The Deployment is only touched once the check lets it through.
+	if err := r.apply(ctx, secret); err != nil {
+		return nil, fmt.Errorf("apply %T %s: %w", secret, secret.GetName(), err)
+	}
+	if held, err := r.checkConfig(ctx, proxy, o, cfg.Hash, secret.Name, apiKey); err != nil {
+		return nil, err
+	} else if held {
+		return o, nil
+	}
+	for _, obj := range objects[1:] {
 		if err := r.apply(ctx, obj); err != nil {
 			return nil, fmt.Errorf("apply %T %s: %w", obj, obj.GetName(), err)
 		}
@@ -470,6 +495,9 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 	if o.configHash != "" {
 		status.ConfigHash = o.configHash
 	}
+	if o.recordCheck {
+		status.ConfigCheck = o.configCheck
+	}
 	for _, c := range []metav1.Condition{o.configValid, o.ready} {
 		c.ObservedGeneration = proxy.Generation
 		meta.SetStatusCondition(&status.Conditions, c)
@@ -510,7 +538,8 @@ func (r *SynapseProxyReconciler) writeStatus(ctx context.Context, proxy *synapse
 	if o.ready.Reason != previousReason && r.Recorder != nil {
 		eventType := corev1.EventTypeNormal
 		switch o.ready.Reason {
-		case ReasonConfigInvalid, ReasonNameCollision, ReasonStickyKeyUnusable, ReasonProgressDeadlineExceeded:
+		case ReasonConfigInvalid, ReasonNameCollision, ReasonStickyKeyUnusable, ReasonProgressDeadlineExceeded,
+			ReasonCheckConfigNotRun, ReasonCheckImageNotPulled:
 			eventType = corev1.EventTypeWarning
 		}
 		r.Recorder.Event(proxy, eventType, o.ready.Reason, o.ready.Message)
@@ -643,6 +672,7 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ServiceAccount{}).
+		Owns(&batchv1.Job{}).
 		// The config Secrets, and the route controller's two outputs, whose
 		// arrival is what a waiting proxy waits for.
 		Owns(&corev1.Secret{}).
@@ -651,4 +681,93 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ConfigMap{}, snippetReaders, builder.OnlyMetadata).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.stickyKeyOwner)).
 		Complete(r)
+}
+
+const (
+	checkPendingRetry = 10 * time.Second
+	checkNotRunRetry  = 5 * time.Minute
+)
+
+// checkConfig has Synapse check the candidate configuration. It reports
+// whether the config is held back: the outcome then says why, and the
+// running Deployment stays as it is.
+func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, hash, secretName, apiKey string) (bool, error) {
+	policy := synapsev1alpha1.ConfigCheckIfPossible
+	if proxy.Spec.ConfigCheck != nil && proxy.Spec.ConfigCheck.Policy != "" {
+		policy = proxy.Spec.ConfigCheck.Policy
+	}
+	if r.Checker == nil {
+		return false, nil
+	}
+	if policy == synapsev1alpha1.ConfigCheckOff {
+		o.recordCheck, o.configCheck = true, nil
+		return false, nil
+	}
+
+	in := checkInput{Proxy: proxy, ConfigSecret: secretName, ConfigHash: hash, APIKey: apiKey}
+	key := in.Key()
+	hold := func() { o.configHash = "" }
+
+	// A finished verdict stands for its key, even once its Job is gone.
+	if st := proxy.Status.ConfigCheck; st != nil && st.Hash == key {
+		switch {
+		case st.Result == synapsev1alpha1.ConfigCheckPassed,
+			st.Result == synapsev1alpha1.ConfigCheckNotRun && policy == synapsev1alpha1.ConfigCheckIfPossible:
+			return false, nil
+		case st.Result == synapsev1alpha1.ConfigCheckFailed:
+			msg := "synapse --check-config refused the configuration"
+			if c := meta.FindStatusCondition(proxy.Status.Conditions, ConditionConfigValid); c != nil && c.Reason == ReasonCheckConfigFailed {
+				msg = c.Message
+			}
+			o.invalid(ReasonCheckConfigFailed, msg)
+			hold()
+			return true, nil
+		}
+	}
+
+	res, err := r.Checker.Check(ctx, in)
+	if err != nil {
+		return false, err
+	}
+	record := func(result synapsev1alpha1.ConfigCheckResult) {
+		o.recordCheck = true
+		o.configCheck = &synapsev1alpha1.ConfigCheckStatus{Hash: key, Result: result}
+	}
+	switch res.State {
+	case checkPassed:
+		record(synapsev1alpha1.ConfigCheckPassed)
+		return false, nil
+	case checkFailed:
+		record(synapsev1alpha1.ConfigCheckFailed)
+		o.invalid(ReasonCheckConfigFailed, res.Message)
+		hold()
+		return true, nil
+	case checkImagePull:
+		o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: ReasonCheckImageNotPulled, Message: res.Message}
+		o.notReady(ReasonCheckImageNotPulled, res.Message)
+		o.requeue = checkPendingRetry
+		hold()
+		return true, nil
+	case checkNotRun:
+		if policy == synapsev1alpha1.ConfigCheckIfPossible {
+			record(synapsev1alpha1.ConfigCheckNotRun)
+			if r.Recorder != nil {
+				r.Recorder.Event(proxy, corev1.EventTypeWarning, ReasonCheckConfigNotRun,
+					"the configuration was applied without a check: "+res.Message)
+			}
+			return false, nil
+		}
+		msg := "the configuration could not be checked, and policy Required holds it: " + res.Message
+		o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: ReasonCheckConfigNotRun, Message: msg}
+		o.notReady(ReasonCheckConfigNotRun, msg)
+		o.requeue = checkNotRunRetry
+		hold()
+		return true, nil
+	}
+	msg := "waiting for synapse --check-config"
+	o.configValid = metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: ReasonCheckPending, Message: msg}
+	o.notReady(ReasonCheckPending, msg)
+	o.requeue = checkPendingRetry
+	hold()
+	return true, nil
 }

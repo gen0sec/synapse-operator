@@ -90,6 +90,8 @@ func TestProxyGateway_FollowsItsInputs(t *testing.T) {
 	create(far)
 	edge := testProxy(ns, "edge")
 	edge.UID = ""
+	// This test has no node to run a check Job on.
+	edge.Spec.ConfigCheck = &synapsev1alpha1.ConfigCheckSpec{Policy: synapsev1alpha1.ConfigCheckOff}
 	create(edge)
 	class := gwClass(ns, ns, "edge")
 	class.Generation = 0
