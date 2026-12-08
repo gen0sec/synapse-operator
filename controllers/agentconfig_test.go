@@ -10,6 +10,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	kptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
@@ -30,6 +31,12 @@ func agentForConfig(mutate ...func(*synapsev1alpha1.SynapseAgentSpec)) *synapsev
 func withEve(e synapsev1alpha1.EveLogSpec) func(*synapsev1alpha1.SynapseAgentSpec) {
 	return func(s *synapsev1alpha1.SynapseAgentSpec) {
 		s.Logging = &synapsev1alpha1.AgentLoggingSpec{Eve: &e}
+	}
+}
+
+func withBaseline(b synapsev1alpha1.EdgeBaselineSpec) func(*synapsev1alpha1.SynapseAgentSpec) {
+	return func(s *synapsev1alpha1.SynapseAgentSpec) {
+		s.EastWest = &synapsev1alpha1.AgentEastWestSpec{Baseline: &b}
 	}
 }
 
@@ -110,6 +117,9 @@ func TestRenderAgentConfig_Golden(t *testing.T) {
 				s.IDS = &synapsev1alpha1.AgentIDSSpec{HomeNet: []string{"10.0.0.0/8", "fd00::/8"}}
 			}),
 		},
+		"edge-baseline": {Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{
+			Enabled: true, LearningSeconds: kptr.To(int64(7200)), NewEdgeTTLSeconds: kptr.To(int64(120)),
+		}))},
 		"eve-stdout": {Agent: agentForConfig(withEve(synapsev1alpha1.EveLogSpec{Enabled: true}))},
 		"eve-stderr": {Agent: agentForConfig(withEve(synapsev1alpha1.EveLogSpec{Enabled: true, Output: "stderr"}))},
 		"eve-file": {Agent: agentForConfig(withEve(synapsev1alpha1.EveLogSpec{
@@ -211,6 +221,81 @@ func TestRenderAgentConfig_Eve(t *testing.T) {
 		err := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withEve(synapsev1alpha1.EveLogSpec{Enabled: true, Output: "stderr"}))})
 		if out.RestartHash == err.RestartHash || out.Hash == err.Hash {
 			t.Error("switching the EVE output did not change the hashes")
+		}
+	})
+}
+
+func TestRenderAgentConfig_EdgeBaseline(t *testing.T) {
+	const keys = "east_west.baseline."
+	t.Run("unset renders no baseline key", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig()})
+		wantAbsent(t, tree, "east_west")
+	})
+	t.Run("enabled renders the file and no window", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}))})
+		wantAt(t, tree, keys+"enabled", true)
+		wantAt(t, tree, keys+"path", "/var/lib/synapse-baseline/edge-baseline.bin")
+		wantAbsent(t, tree, keys+"learning_secs")
+		wantAbsent(t, tree, keys+"new_edge_ttl_secs")
+	})
+	t.Run("each window renders alone", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true, LearningSeconds: kptr.To(int64(7200))}))})
+		wantAt(t, tree, keys+"learning_secs", float64(7200))
+		wantAbsent(t, tree, keys+"new_edge_ttl_secs")
+		tree = agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true, NewEdgeTTLSeconds: kptr.To(int64(120))}))})
+		wantAt(t, tree, keys+"new_edge_ttl_secs", float64(120))
+		wantAbsent(t, tree, keys+"learning_secs")
+	})
+	t.Run("disabled renders enabled false and nothing else", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: false, LearningSeconds: kptr.To(int64(7200))}))})
+		wantAt(t, tree, keys+"enabled", false)
+		wantAbsent(t, tree, keys+"path")
+		wantAbsent(t, tree, keys+"learning_secs")
+	})
+	t.Run("a raw baseline passes through while the struct is unset", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(agentRawConfig(
+			`{"east_west": {"baseline": {"enabled": true, "path": "/var/lib/x/b.bin", "learning_secs": 5000, "new_edge_ttl_secs": 90}}}`))})
+		wantAt(t, tree, keys+"enabled", true)
+		wantAt(t, tree, keys+"path", "/var/lib/x/b.bin")
+		wantAt(t, tree, keys+"learning_secs", float64(5000))
+		wantAt(t, tree, keys+"new_edge_ttl_secs", float64(90))
+	})
+	t.Run("a raw key beside the struct is refused, whatever the struct says", func(t *testing.T) {
+		for _, enabled := range []bool{true, false} {
+			for _, key := range []string{"enabled", "path", "learning_secs", "new_edge_ttl_secs"} {
+				raw := fmt.Sprintf(`{"east_west": {"baseline": {%q: 1}}}`, key)
+				_, err := RenderAgentConfig(AgentConfigInput{Agent: agentForConfig(
+					withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: enabled}), agentRawConfig(raw))})
+				if err == nil {
+					t.Fatalf("enabled=%v: raw %s was accepted", enabled, key)
+				}
+				if want := "spec.config.east_west.baseline." + key; !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "spec.eastWest.baseline") {
+					t.Errorf("err = %v, want it to name %s and spec.eastWest.baseline", err, want)
+				}
+			}
+		}
+	})
+	t.Run("a raw sibling key of the baseline passes through beside the struct", func(t *testing.T) {
+		tree := agentTree(t, AgentConfigInput{Agent: agentForConfig(
+			withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}), agentRawConfig(`{"east_west": {"other": 1}}`))})
+		wantAt(t, tree, "east_west.other", float64(1))
+		wantAt(t, tree, keys+"enabled", true)
+	})
+	t.Run("every key moves RestartHash", func(t *testing.T) {
+		base := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withBaseline(synapsev1alpha1.EdgeBaselineSpec{Enabled: true}))})
+		for name, b := range map[string]synapsev1alpha1.EdgeBaselineSpec{
+			"learning": {Enabled: true, LearningSeconds: kptr.To(int64(7200))},
+			"ttl":      {Enabled: true, NewEdgeTTLSeconds: kptr.To(int64(120))},
+			"disabled": {Enabled: false},
+		} {
+			out := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig(withBaseline(b))})
+			if out.RestartHash == base.RestartHash || out.Hash == base.Hash {
+				t.Errorf("%s: the hashes did not change", name)
+			}
+		}
+		none := renderAgentOK(t, AgentConfigInput{Agent: agentForConfig()})
+		if none.RestartHash == base.RestartHash {
+			t.Error("turning the baseline on did not change RestartHash")
 		}
 	})
 }
