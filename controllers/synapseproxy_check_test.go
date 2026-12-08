@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -66,8 +67,11 @@ func (e *proxyEnv) stuck(job batchv1.Job, reason string) {
 func (e *proxyEnv) pod(job batchv1.Job, state corev1.ContainerState) {
 	e.t.Helper()
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name}},
-		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "synapse", Image: "example.test/synapse:1.0.0"}}},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: e.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&job, batchv1.SchemeGroupVersion.WithKind("Job"))},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "synapse", Image: "example.test/synapse:1.0.0"}}},
 	}
 	e.create(pod)
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "synapse", State: state}}
@@ -435,9 +439,144 @@ func TestSetupProxyControllers_WiresTheChecker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := newProxyReconciler(mgr)
+	r := newProxyReconciler(mgr, "")
 	jc, ok := r.Checker.(*jobChecker)
 	if !ok || jc.Client == nil || jc.Reader == nil {
 		t.Fatalf("the proxy controller's checker is %#v, want a jobChecker with a client and a reader", r.Checker)
+	}
+	if r.NoJobs {
+		t.Error("the proxy controller does not watch Jobs although it may")
+	}
+}
+
+func TestSetupProxyControllers_WithoutJobAccessChecksNothing(t *testing.T) {
+	mgr, err := ctrl.NewManager(apiServer(t), ctrl.Options{
+		Scheme:  proxyTestScheme(t),
+		Metrics: metricsserver.Options{BindAddress: "0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newProxyReconciler(mgr, "list, watch")
+	if !r.NoJobs {
+		t.Error("the proxy controller watches Jobs it may not list")
+	}
+	res, err := r.Checker.Check(context.Background(), testCheckInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.State != checkNotRun {
+		t.Fatalf("verdict is %v, want not run", res.State)
+	}
+	for _, want := range []string{"list, watch", "jobs", proxyInstall} {
+		if !strings.Contains(res.Message, want) {
+			t.Errorf("message %q lacks %q", res.Message, want)
+		}
+	}
+}
+
+// An operator whose role has no rule for Jobs, found as the operator finds it
+// out before it starts.
+func TestProxy_NoRuleForJobsStillApplies(t *testing.T) {
+	role, _ := loadProxyRole(t)
+	var older []grant
+	for _, g := range grantsOf(t, role) {
+		if g.group != "batch" || g.resource != "jobs" {
+			older = append(older, g)
+		}
+	}
+	missingJobs := func(t *testing.T) string {
+		name := fmt.Sprintf("proxy-role-%d", rbacTestRuns.Add(1))
+		cfg, _ := operatorHolding(t, rbacAdmin(t), roleOf(name, older), bindingOf(name))
+		as, err := client.New(cfg, client.Options{Scheme: proxyTestScheme(t)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing, err := CheckJobAccess(context.Background(), as, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return missing
+	}
+	t.Run("IfPossible", func(t *testing.T) {
+		e := newProxyEnv(t)
+		p := e.running()
+		first := e.configSecretName()
+		events := e.withChecker(real)
+		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t)}
+
+		e.debug(p, "debug")
+		e.reconcile(p)
+
+		if e.configSecretName() == first {
+			t.Error("the config was held back because Jobs cannot be used")
+		}
+		if !hasEvent(drain(events), "Warning CheckConfigNotRun") {
+			t.Error("no Warning event CheckConfigNotRun")
+		}
+		if n := len(e.checkJobs()); n != 0 {
+			t.Errorf("%d check Jobs", n)
+		}
+	})
+	t.Run("Required", func(t *testing.T) {
+		e := newProxyEnv(t)
+		p := e.running(e.policy(synapsev1alpha1.ConfigCheckRequired))
+		first := e.configSecretName()
+		e.withChecker(real)
+		e.proxies.Checker = noJobsChecker{Missing: missingJobs(t)}
+
+		e.debug(p, "debug")
+		res := e.reconcile(p)
+
+		if e.configSecretName() != first {
+			t.Error("an unchecked config was applied under policy Required")
+		}
+		c := wantCondition(t, p, ConditionConfigValid, metav1.ConditionUnknown, ReasonCheckConfigNotRun)
+		if !strings.Contains(c.Message, "jobs") {
+			t.Errorf("message is %q", c.Message)
+		}
+		if res.RequeueAfter != 5*time.Minute {
+			t.Errorf("requeue after %v, want 5m", res.RequeueAfter)
+		}
+	})
+}
+
+// Under Required the retry runs a new check. It does not read again what the
+// last one left behind.
+func TestProxy_RequiredRetryRunsANewCheck(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(e.policy(synapsev1alpha1.ConfigCheckRequired))
+	first := e.configSecretName()
+	now := real
+	e.withChecker(func() time.Time { return now() })
+
+	e.debug(p, "debug")
+	e.reconcile(p)
+	old := e.onlyCheckJob()
+	e.ran(old, 2, "usage: synapse")
+	e.reconcile(p)
+	if e.onlyCheckJob().UID != old.UID {
+		t.Fatal("the Job was replaced before the retry")
+	}
+
+	now = func() time.Time { return time.Now().Add(checkNotRunRetry + time.Minute) }
+	res := e.reconcile(p)
+
+	job := e.onlyCheckJob()
+	if job.UID == old.UID {
+		t.Fatal("the retry read the Job of the last check again")
+	}
+	wantCondition(t, p, ConditionConfigValid, metav1.ConditionUnknown, ReasonCheckPending)
+	if res.RequeueAfter != checkPendingRetry {
+		t.Errorf("requeue after %v, want %v", res.RequeueAfter, checkPendingRetry)
+	}
+	// What the garbage collector does with the pod of a Job that is gone.
+	if err := e.k8s.Delete(e.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: old.Name + "-pod"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.ran(job, 0, "")
+	e.reconcile(p)
+	if e.configSecretName() == first {
+		t.Error("the config was not applied once the new check passed")
 	}
 }

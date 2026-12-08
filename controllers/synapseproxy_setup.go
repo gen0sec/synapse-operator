@@ -3,7 +3,9 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -20,7 +22,7 @@ const proxyInstall = "config/proxy-controller"
 // the one that runs the proxy itself.
 //
 // namespace is the one the operator is limited to, or empty.
-func SetupProxyControllers(ctx context.Context, mgr ctrl.Manager, clusterDomain, namespace string) error {
+func SetupProxyControllers(ctx context.Context, mgr ctrl.Manager, clusterDomain, namespace, jobsMissing string) error {
 	// Looked at once, here. CRDs installed later are found when the operator
 	// next starts.
 	gatewayAPI, err := GatewayAPIServed(mgr.GetRESTMapper())
@@ -55,7 +57,10 @@ func SetupProxyControllers(ctx context.Context, mgr ctrl.Manager, clusterDomain,
 	if err := routes.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("route controller: %w", err)
 	}
-	proxies := newProxyReconciler(mgr)
+	if jobsMissing != "" {
+		mgr.GetLogger().Info("the operator may not use Jobs: configurations are not checked before they are applied (policy Required holds them). The role that allows it is in "+proxyInstall, "missing", jobsMissing)
+	}
+	proxies := newProxyReconciler(mgr, jobsMissing)
 	if err := proxies.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("proxy controller: %w", err)
 	}
@@ -64,13 +69,18 @@ func SetupProxyControllers(ctx context.Context, mgr ctrl.Manager, clusterDomain,
 
 // newProxyReconciler is the proxy controller as the operator runs it, with
 // the configuration check on.
-func newProxyReconciler(mgr ctrl.Manager) *SynapseProxyReconciler {
-	return &SynapseProxyReconciler{
+func newProxyReconciler(mgr ctrl.Manager, jobsMissing string) *SynapseProxyReconciler {
+	r := &SynapseProxyReconciler{
 		Client:     mgr.GetClient(),
 		Recorder:   mgr.GetEventRecorderFor("synapse-proxy"),
 		RuleReader: mgr.GetAPIReader(),
 		Checker:    &jobChecker{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()},
 	}
+	if jobsMissing != "" {
+		r.Checker = noJobsChecker{Missing: jobsMissing}
+		r.NoJobs = true
+	}
+	return r
 }
 
 // CheckProxyAccess says why the SynapseProxy controllers cannot run as
@@ -94,4 +104,37 @@ func CheckProxyAccess(ctx context.Context, c client.Reader, namespace string) er
 		return fmt.Errorf("not allowed to read SynapseProxy resources; the role that allows it is in %s: %w", proxyInstall, err)
 	}
 	return err
+}
+
+// noJobsChecker stands in for the Job checker when the operator may not use
+// Jobs. It runs nothing: the policy decides what a configuration that was not
+// checked does.
+type noJobsChecker struct{ Missing string }
+
+func (c noJobsChecker) Check(context.Context, checkInput) (checkResult, error) {
+	return checkResult{State: checkNotRun, Message: fmt.Sprintf(
+		"the operator is not allowed to %s jobs, so nothing runs the check; the role that allows it is in %s", c.Missing, proxyInstall)}, nil
+}
+
+// CheckJobAccess names the verbs on Jobs the operator is refused, joined by
+// ", ", or returns "". The configuration check needs all of them: a controller
+// that watches Jobs stops the manager when it cannot list them.
+func CheckJobAccess(ctx context.Context, c client.Client, namespace string) (string, error) {
+	var missing []string
+	for _, verb := range []string{"list", "watch", "create", "delete"} {
+		review := &authorizationv1.SelfSubjectAccessReview{
+			Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+				ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Namespace: namespace, Group: "batch", Resource: "jobs", Verb: verb,
+				},
+			},
+		}
+		if err := c.Create(ctx, review); err != nil {
+			return "", fmt.Errorf("whether Jobs may be %sed: %w", verb, err)
+		}
+		if !review.Status.Allowed {
+			missing = append(missing, verb)
+		}
+	}
+	return strings.Join(missing, ", "), nil
 }

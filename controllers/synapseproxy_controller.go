@@ -100,6 +100,8 @@ type SynapseProxyReconciler struct {
 	// Checker has Synapse check a configuration before it is applied. Nil
 	// means no check.
 	Checker Checker
+	// NoJobs leaves Jobs unwatched.
+	NoJobs bool
 }
 
 // proxyOutcome is what one reconcile concluded, to be written to status.
@@ -664,7 +666,7 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		// Named explicitly: the route controller is also `For` this kind.
 		Named("synapse-proxy").
 		// Only the spec: this controller's own status writes are not news.
@@ -672,15 +674,18 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ServiceAccount{}).
-		Owns(&batchv1.Job{}).
 		// The config Secrets, and the route controller's two outputs, whose
 		// arrival is what a waiting proxy waits for.
 		Owns(&corev1.Secret{}).
 		Owns(&corev1.ConfigMap{}).
 		Watches(&corev1.Secret{}, readers).
 		Watches(&corev1.ConfigMap{}, snippetReaders, builder.OnlyMetadata).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.stickyKeyOwner)).
-		Complete(r)
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.stickyKeyOwner))
+	// A watch on Jobs the operator may not list stops the manager.
+	if !r.NoJobs {
+		b = b.Owns(&batchv1.Job{})
+	}
+	return b.Complete(r)
 }
 
 const (
@@ -704,7 +709,7 @@ func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapse
 		return false, nil
 	}
 
-	in := checkInput{Proxy: proxy, ConfigSecret: secretName, ConfigHash: hash, APIKey: apiKey}
+	in := checkInput{Proxy: proxy, ConfigSecret: secretName, ConfigHash: hash, APIKey: apiKey, Policy: policy}
 	key := in.Key()
 	hold := func() { o.configHash = "" }
 

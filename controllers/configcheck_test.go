@@ -51,6 +51,9 @@ func TestCheckJob_Pod(t *testing.T) {
 	if len(job.OwnerReferences) != 1 || job.OwnerReferences[0].Name != "edge" || kptr.Deref(job.OwnerReferences[0].Controller, false) != true {
 		t.Errorf("the Job is not controlled by the proxy: %+v", job.OwnerReferences)
 	}
+	if job.Annotations[checkKeyAnnotation] != in.Key() {
+		t.Errorf("the Job's key annotation is %q, want %q", job.Annotations[checkKeyAnnotation], in.Key())
+	}
 	if job.Labels[proxyPartLabel] != proxyPartCheck || job.Labels[checkForLabel] != "edge" {
 		t.Errorf("the Job's labels are %v", job.Labels)
 	}
@@ -256,6 +259,8 @@ func TestCheckVerdict(t *testing.T) {
 	complete := batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}
 	failed := batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "DeadlineExceeded"}
 	j := job(time.Second)
+	pulled := job(30*time.Second, failed)
+	pulled.Annotations = map[string]string{checkPullAnnotation: "ImagePullBackOff"}
 
 	for _, tc := range []struct {
 		name string
@@ -279,6 +284,8 @@ func TestCheckVerdict(t *testing.T) {
 		{"image pull error", j, []corev1.Pod{podWaiting(j, "ErrImagePull")}, checkImagePull, "ErrImagePull"},
 		{"image pull is held even past 120 s", job(300 * time.Second), []corev1.Pod{podWaiting(j, "ImagePullBackOff")}, checkImagePull, ""},
 		{"the Job failed with no pod verdict", job(30*time.Second, failed), nil, checkNotRun, "DeadlineExceeded"},
+		{"the Job failed after a pull failure, its pod gone", pulled, nil, checkImagePull, "ImagePullBackOff"},
+		{"a refusal outranks a recorded pull failure", pulled, []corev1.Pod{podExit(j, 1, "error: bad")}, checkFailed, "error: bad"},
 		{"a refusal outranks a failed Job", job(30*time.Second, failed), []corev1.Pod{podExit(j, 1, "error: bad")}, checkFailed, "error: bad"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

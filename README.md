@@ -258,21 +258,21 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
 
 ### Configuration check
 
-Before a configuration reaches the Deployment, the operator runs the proxy's own image with `synapse --check-config` against it, in a Job. The Job holds the rendered configuration and an empty routes file, and nothing else: no certificates, no sticky-session key, no API key. It runs as a non-root user with a read-only root filesystem and no capabilities. The image MUST be Synapse 0.8.9 or newer; an older one has no such flag, and the check cannot run.
+Before a configuration reaches the Deployment, the operator runs the proxy's own image with `synapse --check-config` against it, in a Job. The Job mounts the same rendered configuration as the workload, API key included, and an empty routes file. It has no certificates, no sticky-session key and no data directory. It runs as a non-root user with a read-only root filesystem and no capabilities. The image MUST be Synapse 0.8.9 or newer; an older one has no such flag, and the check cannot run.
 
 `spec.configCheck.policy` says what to do when the check gives no answer:
 
 | Policy | Check could not run (Jobs forbidden, no verdict in 120 s, any exit code but 0 and 1) |
 | --- | --- |
 | `IfPossible` (default) | The configuration is applied, with a Warning event `CheckConfigNotRun`. |
-| `Required` | The configuration is held, with `ConfigValid` Unknown and reason `CheckConfigNotRun`, and the check is retried every 5 minutes. |
+| `Required` | The configuration is held, with `ConfigValid` Unknown and reason `CheckConfigNotRun`, and after 5 minutes a new Job replaces the one that gave no answer, and runs the check again. |
 | `Off` | No Job is created. |
 
 Whatever the policy, a refusal (exit 1) holds the configuration: `ConfigValid` is False with reason `CheckConfigFailed` and Synapse's error lines, with the API key redacted. A check still running holds it with reason `CheckPending`, and an image that cannot be pulled with `CheckImageNotPulled`. A held configuration leaves the running Deployment and its configuration Secret as they are, and nothing is pruned.
 
-A check is valid for one image and one configuration. `status.configCheck` records which, and its result, so a finished check is not run again once its Job is gone. A newer spec replaces a check still running for an older one.
+A check is valid for one image and one configuration. `status.configCheck` records which, and its result, so a finished check is not run again once its Job is gone. A newer spec replaces a check still running for an older one. An image that cannot be pulled keeps that verdict after the Job's deadline has removed its pod.
 
-The operator needs the `batch` `jobs` grants (and `jobs/finalizers`) and `pods` read access, all in `config/proxy-controller/rbac.yaml`.
+The operator needs the `batch` `jobs` grants (get, list, watch, create, delete and patch, and `jobs/finalizers`) and `pods` read access, all in `config/proxy-controller/rbac.yaml`. The operator asks the API server at startup whether it may list, watch, create and delete Jobs. If it may not, it starts without watching Jobs and runs no check: policy `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. The log says which verbs are missing.
 
 ### Gateway API for a `SynapseProxy`
 

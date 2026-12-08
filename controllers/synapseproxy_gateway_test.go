@@ -53,7 +53,7 @@ func TestProxyGateway_FollowsItsInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SetupProxyControllers(context.Background(), mgr, "cluster.local", ""); err != nil {
+	if err := SetupProxyControllers(context.Background(), mgr, "cluster.local", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

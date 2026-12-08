@@ -76,6 +76,8 @@ rules:
       - watch
       - create
       - delete
+      # Keeps a pull failure on the Job, whose pod is gone once it times out.
+      - patch
   # The check's stub routes file is owned by its Job. A cluster that enforces
   # owner-reference permissions asks for this before it allows that.
   - apiGroups:

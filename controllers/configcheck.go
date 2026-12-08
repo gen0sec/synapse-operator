@@ -32,6 +32,9 @@ const (
 	// jobNameLabel is set by the Job controller on the pods of a Job.
 	jobNameLabel = "job-name"
 
+	checkKeyAnnotation  = "synapse.gen0sec.com/check-key"
+	checkPullAnnotation = "synapse.gen0sec.com/check-pull"
+
 	// checkPatience is how long a check may go without a verdict before it
 	// counts as one that could not run.
 	checkPatience = 120 * time.Second
@@ -48,6 +51,7 @@ type checkInput struct {
 	ConfigHash   string
 	// APIKey is only used to redact it from messages.
 	APIKey string
+	Policy synapsev1alpha1.ConfigCheckPolicy
 }
 
 // Key identifies a check. A check is valid for one image and one config.
@@ -88,6 +92,7 @@ func buildCheckJob(in checkInput) (*batchv1.Job, *corev1.ConfigMap) {
 	}
 
 	jobMeta := meta()
+	jobMeta.Annotations = map[string]string{checkKeyAnnotation: in.Key()}
 	jobMeta.OwnerReferences = []metav1.OwnerReference{
 		*metav1.NewControllerRef(p, synapsev1alpha1.GroupVersion.WithKind("SynapseProxy")),
 	}
@@ -220,6 +225,9 @@ func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, apiKey str
 			return checkResult{State: checkPassed}
 		case batchv1.JobFailed:
 			if pulling == "" {
+				pulling = job.Annotations[checkPullAnnotation]
+			}
+			if pulling == "" {
 				return checkResult{State: checkNotRun, Message: "the check Job failed: " + c.Reason}
 			}
 		}
@@ -274,32 +282,85 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 
 	live := &batchv1.Job{}
 	err := c.Client.Get(ctx, key, live)
-	if apierrors.IsNotFound(err) {
-		if err := c.Client.Create(ctx, job); err != nil {
-			switch {
-			case apierrors.IsAlreadyExists(err):
-				return checkResult{State: checkPending}, nil
-			case apierrors.IsForbidden(err):
-				return checkResult{State: checkNotRun, Message: "the operator may not create check Jobs"}, nil
-			}
+	switch {
+	case apierrors.IsNotFound(err):
+		return c.create(ctx, job)
+	case err != nil:
+		return checkResult{}, err
+	case !metav1.IsControlledBy(live, in.Proxy):
+		return checkResult{State: checkNotRun, Message: fmt.Sprintf("a Job named %s exists and the proxy does not control it", live.Name)}, nil
+	case live.Annotations[checkKeyAnnotation] != in.Key():
+		if err := c.remove(ctx, live); err != nil {
 			return checkResult{}, err
 		}
-		live = job
-	} else if err != nil {
-		return checkResult{}, err
+		return c.create(ctx, job)
 	}
 
 	pods := &corev1.PodList{}
 	if err := c.Reader.List(ctx, pods, client.InNamespace(key.Namespace), client.MatchingLabels{jobNameLabel: key.Name}); err != nil {
 		return checkResult{}, err
 	}
-	res := checkVerdict(live, pods.Items, c.now(), in.APIKey)
-	if res.State == checkPending {
+	// A Job of the same name has the same label on its pods: only those the
+	// Job controls are its own.
+	var own []corev1.Pod
+	for i := range pods.Items {
+		if metav1.IsControlledBy(&pods.Items[i], live) {
+			own = append(own, pods.Items[i])
+		}
+	}
+	res := checkVerdict(live, own, c.now(), in.APIKey)
+	switch res.State {
+	case checkPending:
 		if err := c.ensureStub(ctx, live, stub); err != nil {
 			return checkResult{}, err
 		}
+	case checkImagePull:
+		if live.Annotations[checkPullAnnotation] == "" {
+			if err := c.recordPull(ctx, live, res.Message); err != nil {
+				return checkResult{}, err
+			}
+		}
+	case checkNotRun:
+		// A Required check that gave no verdict is run again at the retry.
+		// The Job it reads is finished or timed out and would say the same.
+		if in.Policy == synapsev1alpha1.ConfigCheckRequired && c.now().Sub(live.CreationTimestamp.Time) >= checkNotRunRetry {
+			if err := c.remove(ctx, live); err != nil {
+				return checkResult{}, err
+			}
+			return c.create(ctx, job)
+		}
 	}
 	return res, nil
+}
+
+func (c *jobChecker) create(ctx context.Context, job *batchv1.Job) (checkResult, error) {
+	if err := c.Client.Create(ctx, job); err != nil {
+		switch {
+		case apierrors.IsAlreadyExists(err):
+			return checkResult{State: checkPending}, nil
+		case apierrors.IsForbidden(err):
+			return checkResult{State: checkNotRun, Message: "the operator may not create check Jobs"}, nil
+		}
+		return checkResult{}, err
+	}
+	return checkResult{State: checkPending}, nil
+}
+
+func (c *jobChecker) remove(ctx context.Context, job *batchv1.Job) error {
+	err := c.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground))
+	return client.IgnoreNotFound(err)
+}
+
+// recordPull keeps the pull failure on the Job: the pod that showed it goes
+// when the Job's deadline ends.
+func (c *jobChecker) recordPull(ctx context.Context, job *batchv1.Job, message string) error {
+	reason := strings.TrimPrefix(message, "the image cannot be pulled: ")
+	base := job.DeepCopy()
+	if job.Annotations == nil {
+		job.Annotations = map[string]string{}
+	}
+	job.Annotations[checkPullAnnotation] = reason
+	return client.IgnoreNotFound(c.Client.Patch(ctx, job, client.MergeFrom(base)))
 }
 
 // ensureStub creates the routes file the pod waits for. It is owned by the
@@ -328,7 +389,7 @@ func (c *jobChecker) dropOlder(ctx context.Context, in checkInput, keep string) 
 	}
 	for i := range jobs.Items {
 		j := &jobs.Items[i]
-		if j.Name == keep {
+		if j.Name == keep || !metav1.IsControlledBy(j, in.Proxy) {
 			continue
 		}
 		if err := c.Client.Delete(ctx, j, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
