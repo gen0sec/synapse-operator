@@ -270,9 +270,21 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 			return o, nil
 		}
 	}
+	mayRunOtherImage := false
+	if pages != nil && checked {
+		var err error
+		if mayRunOtherImage, err = r.mayRunOtherImage(ctx, proxy, objects[3].(*appsv1.Deployment)); err != nil {
+			return nil, err
+		}
+	}
+	var appliedGeneration int64
 	for _, obj := range objects[1:] {
-		if err := r.apply(ctx, obj); err != nil {
+		applied, err := applyObject(ctx, r.Client, proxyFieldOwner, obj)
+		if err != nil {
 			return nil, fmt.Errorf("apply %T %s: %w", obj, obj.GetName(), err)
+		}
+		if _, ok := obj.(*appsv1.Deployment); ok {
+			appliedGeneration = applied.GetGeneration()
 		}
 	}
 	if err := r.pruneConfigSecrets(ctx, proxy, secret.Name); err != nil {
@@ -284,19 +296,24 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return nil, err
 	}
 	reason, message = rolloutState(&deploy)
-	// A set is accepted only for the content the check passed, and once the
-	// pods run the image that checked it: an older Synapse refuses a routes
-	// file that has response_pages.
+	// A set is accepted only for the content the check passed. An older
+	// Synapse refuses a routes file that has response_pages, so while pods
+	// may still run another image than the one that checked it, the set
+	// waits for the rollout. The cache may still show the roll before this
+	// apply, which is why its generation must reach the applied one.
 	if pages != nil && checked {
-		if reason != ReasonApplied {
-			if o.requeue == 0 || o.requeue > checkPendingRetry {
-				o.requeue = checkPendingRetry
+		if mayRunOtherImage && (deploy.Generation < appliedGeneration || reason != ReasonApplied) {
+			if o.requeue == 0 || o.requeue > checkNotRunRetry {
+				o.requeue = checkNotRunRetry
 			}
 		} else if collided, err := r.acceptOrCollide(ctx, proxy, o, pages); err != nil {
 			return nil, err
 		} else if collided {
 			return o, nil
 		}
+	}
+	if deploy.Generation < appliedGeneration && reason == ReasonApplied {
+		reason, message = ReasonRollingOut, "waiting for the Deployment to be observed"
 	}
 	if reason == ReasonApplied {
 		o.ready = metav1.Condition{Type: ConditionReady, Status: metav1.ConditionTrue, Reason: reason, Message: message}
@@ -796,6 +813,32 @@ func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapse
 		verdict = proxy.Status.ConfigCheck
 	}
 	return false, policy == synapsev1alpha1.ConfigCheckOff || (verdict != nil && verdict.Result == synapsev1alpha1.ConfigCheckPassed), nil
+}
+
+// mayRunOtherImage says whether pods may still run an image other than the one
+// the check used: the Deployment is about to change image, or a ReplicaSet
+// with pods runs another.
+func (r *SynapseProxyReconciler) mayRunOtherImage(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, want *appsv1.Deployment) (bool, error) {
+	image := want.Spec.Template.Spec.Containers[0].Image
+	var current appsv1.Deployment
+	if err := r.Get(ctx, client.ObjectKeyFromObject(proxy), &current); err == nil {
+		if cs := current.Spec.Template.Spec.Containers; len(cs) > 0 && cs[0].Image != image {
+			return true, nil
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	var replicaSets appsv1.ReplicaSetList
+	if err := r.List(ctx, &replicaSets, client.InNamespace(proxy.Namespace), client.MatchingLabels(proxySelector(proxy))); err != nil {
+		return false, err
+	}
+	for i := range replicaSets.Items {
+		rs := &replicaSets.Items[i]
+		if cs := rs.Spec.Template.Spec.Containers; rs.Status.Replicas > 0 && len(cs) > 0 && cs[0].Image != image {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // acceptOrCollide accepts the set, or reports the object that is in the way.

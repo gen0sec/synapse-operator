@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
@@ -450,5 +452,102 @@ func TestProxy_PagesWaitForTheRolloutOfTheCheckedImage(t *testing.T) {
 	e.reconcile(p)
 	if got, _ := e.acceptedPage(); got != "<p>two</p>" {
 		t.Errorf("accepted copy is %q after the rollout, want the new set", got)
+	}
+}
+
+// staleDeployments serves the Deployment the way an informer cache does just
+// after an apply: the generation and the status of the roll before it.
+type staleDeployments struct{ client.Client }
+
+func (c staleDeployments) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if d, ok := obj.(*appsv1.Deployment); ok && d.Generation > 1 {
+		d.Generation--
+		d.Status.ObservedGeneration = d.Generation
+	}
+	return nil
+}
+
+func TestProxy_PagesWaitWhenTheCacheStillShowsTheOldRollout(t *testing.T) {
+	e := newProxyEnv(t)
+	e.withChecker(real)
+	p := e.checkedPages("<p>one</p>")
+	known := e.checkJobs()
+	e.proxies.Client = staleDeployments{e.k8s}
+
+	e.setUserPage("<p>two</p>")
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Image = "example.test/synapse:2.0.0" })
+	e.reconcile(p)
+	job := e.newCheckJob(known)
+	e.reconcile(p)
+	e.ran(job, 0, "")
+	e.reconcile(p)
+
+	if got := e.deployment().Spec.Template.Spec.Containers[0].Image; got != "example.test/synapse:2.0.0" {
+		t.Fatalf("the Deployment runs %s", got)
+	}
+	if got, _ := e.acceptedPage(); got != "<p>one</p>" {
+		t.Errorf("accepted copy is %q, the cache showed the roll before the image change", got)
+	}
+}
+
+func TestProxy_PageEditIsAcceptedWhileAReplicaIsStuck(t *testing.T) {
+	e := newProxyEnv(t)
+	e.withChecker(real)
+	p := e.checkedPages("<p>one</p>")
+	known := e.checkJobs()
+	d := e.deployment()
+	changeStatus(t, e.k8s, d, func() {
+		d.Status.AvailableReplicas = 0
+		d.Status.ReadyReplicas = 0
+		d.Status.Conditions = []appsv1.DeploymentCondition{{
+			Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded", Message: "stuck",
+		}}
+	})
+
+	e.setUserPage("<p>two</p>")
+	e.reconcile(p)
+	job := e.newCheckJob(known)
+	e.reconcile(p)
+	e.ran(job, 0, "")
+	e.reconcile(p)
+
+	if got, _ := e.acceptedPage(); got != "<p>two</p>" {
+		t.Errorf("accepted copy is %q, a rollout the edit did not cause held it", got)
+	}
+}
+
+func TestProxy_RetryOfAHeldSetDoesNotHoldTheProxy(t *testing.T) {
+	e := newProxyEnv(t)
+	now := real
+	e.withChecker(func() time.Time { return now() })
+	e.setUserPage("<p>one</p>")
+	p := e.proxy(withBlockPage)
+	e.renderRoutes(p)
+	e.reconcile(p)
+	old := e.onlyCheckJob()
+	e.reconcile(p)
+	e.ran(old, 2, "usage: synapse")
+	e.reconcile(p)
+
+	now = func() time.Time { return time.Now().Add(checkNotRunRetry + time.Minute) }
+	e.reconcile(p)
+	if e.onlyCheckJob().UID == old.UID {
+		t.Fatal("the held set was not checked again")
+	}
+	now = real
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Replicas = kptr.To(int32(3)) })
+	e.reconcile(p)
+
+	if r := e.deployment().Spec.Replicas; r == nil || *r != 3 {
+		t.Errorf("the Deployment has replicas %v, a retry in flight held the edit", r)
+	}
+	if c := meta.FindStatusCondition(p.Status.Conditions, ConditionConfigValid); c == nil || c.Status != metav1.ConditionTrue {
+		t.Errorf("ConfigValid is %+v while a retry runs", c)
+	}
+	if _, ok := e.acceptedPage(); ok {
+		t.Error("the set was accepted before the retry passed")
 	}
 }

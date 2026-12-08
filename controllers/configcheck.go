@@ -671,6 +671,10 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 		d.Held, d.Reason, d.Requeue = true, ReasonCheckConfigNotRun, checkNotRunRetry
 		d.Message = "the configuration could not be checked, and policy Required holds it: " + res.Message
 	default:
+		if in.RetryNotRun && prior != nil && prior.Hash == key && prior.Result == synapsev1alpha1.ConfigCheckNotRun {
+			// The configuration is already applied: only the pages wait.
+			return checkDecision{Requeue: checkPendingRetry}, nil
+		}
 		d.Held, d.Reason, d.Requeue = true, ReasonCheckPending, checkPendingRetry
 		d.Message = "waiting for synapse --check-config"
 	}
