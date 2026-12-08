@@ -264,14 +264,23 @@ func TestRender_ResponsePageSetOnlyTheOwnerChooses(t *testing.T) {
 }
 
 func TestRender_ResponsePageSetDelegationDoesNotApply(t *testing.T) {
+	// The host belongs to the namespace of the Gateway, so the route of b is
+	// delegated its hsts annotations. Its page set is not delegated.
 	events := &objEvents{}
 	r := setsReconciler(t, events, setsPages("<p>s</p>"), false,
-		ingressIn("a", "shop", "shop.example.com", "/"),
-		hstsRoute("b", "intruder", "shop.example.com", "/other", pageSetKey, "strict"))
+		ingressIn("default", "shop", "shop.example.com", "/"),
+		hstsRoute("b", "intruder", "shop.example.com", "/other", pageSetKey, "strict", "hsts-max-age", "600"))
 	r.GatewayHSTSDelegation = true
 	out := setsRender(t, r)[UpstreamsKey]
-	if strings.Contains(hostBlock(t, out, "shop.example.com"), "response_pages") {
+	block := hostBlock(t, out, "shop.example.com")
+	if !strings.Contains(block, "600") {
+		t.Fatalf("control: delegation did not apply to the hsts of the route:\n%s", out)
+	}
+	if strings.Contains(block, "response_pages") {
 		t.Errorf("hsts delegation let a route choose the pages:\n%s", out)
+	}
+	if got := events.reason("ResponsePageSetNotOwner"); len(got) != 1 {
+		t.Errorf("ResponsePageSetNotOwner events: %v", got)
 	}
 }
 
