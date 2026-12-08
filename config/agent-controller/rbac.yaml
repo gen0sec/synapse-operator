@@ -14,7 +14,8 @@
 # Every grant here is one the controller has been seen to use, and none is
 # missing: the tests in controllers/synapseagent_rbac_test.go run it as this
 # ServiceAccount, holding this role, and fail on either. Nothing is deleted:
-# what an agent owns goes with it through its owner references.
+# what an agent owns goes with it through its owner references. The check
+# Jobs are deleted only to be replaced.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -68,6 +69,39 @@ rules:
       - watch
       - create
       - patch
+  # The configuration check: one Job per image and restart-requiring
+  # configuration, run before it reaches the Secret and the DaemonSet. Its
+  # candidate Secret is owned by the Job, so the Job's time to live removes
+  # it and nothing here deletes a Secret.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      # Keeps a pull failure on the Job, whose pod is gone once it times out.
+      - patch
+  # The candidate Secret is owned by its Job. A cluster that enforces
+  # owner-reference permissions asks for this before it allows that.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs/finalizers
+    verbs:
+      - update
+  # The pods of a check Job: whether it ran, and what it said.
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
   # The rule files of spec.ids.rules. Secrets are read above.
   - apiGroups:
       - ""

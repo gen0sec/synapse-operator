@@ -465,6 +465,20 @@ Where the `SynapseProxy` controller is installed too, `config/proxy-controller` 
 - **Synapse 0.8.10 needs a newer kernel for the BPF firewall on some hosts.** On an architecture other than x86-64, the BPF firewall refuses to load below Linux 5.17. Nodes of such an architecture MUST run a kernel from 5.17 or later. On x86-64 the supported kernels are 5.10 LTS and later.
 - **Synapse 0.8.10 without `HOME_NET` counts the private ranges as home.** The operator always renders `HOME_NET` for a `SynapseAgent`, from `spec.ids.homeNet` or from the cluster, so this default does not apply to it.
 
+### Configuration check
+
+Before a configuration that restarts the pods reaches the agent's Secret and DaemonSet, the operator runs the agent's own image with `synapse --check-config` against it, in a Job. The image MUST be Synapse 0.8.9 or newer.
+
+`spec.configCheck.policy` and `status.configCheck` work as for a [`SynapseProxy`](#configuration-check): `IfPossible` (default), `Required` and `Off`, and the same reasons on `ConfigValid`. A refusal holds the configuration, and the running DaemonSet and its Secret are left as they are.
+
+- **It is not a canary.** The Job runs without the host. It does not mount `hostPath` volumes, which includes the baseline and the EVE log, and it has no host network or PID, no privilege and no capabilities. It reads only the user's ConfigMap, Secret and projected volumes, read-only. A failure that is specific to a node (a missing device, an interface that does not exist, a kernel without XDP) is not found by it, and still stalls the roll at the first node.
+- **Hot IDS changes are not checked.** The check is keyed by the image and the restart hash, so a change to HOME_NET or the rules runs no Job and the Secret is written in place. While a check is refused or held, those changes are held with it.
+- **An image bump is checked against the configuration that is running.**
+- **The Job mounts the same configuration as the workload, API key included.** The candidate configuration is a Secret owned by the Job, which its time to live removes. Anyone who may read Secrets in the namespace may read it until then.
+- **Without access to Jobs,** the operator starts without watching them and checks nothing: `IfPossible` applies the configuration with the `CheckConfigNotRun` warning, and `Required` holds it. Restart the operator after fixing the role.
+
+The Job and pod rules are in `config/agent-controller/rbac.yaml`.
+
 ### Custom IDS rules
 
 `spec.ids.rules` lists up to 16 sources of rule files. Each source is a `configMapRef` or a `secretRef` in the agent's namespace, and may name `keys`. Without `keys`, every key that ends in `.rules` is used.
@@ -655,7 +669,7 @@ spec:
 
 | Condition | Meaning |
 |---|---|
-| `ConfigValid` | `True` (`Rendered`) when the spec renders to a Synapse configuration. `False` carries `InvalidConfig` (a refused key, an entry that is not an address, bad text), `InvalidVolumes` (a volume or mount the operator refuses), `SecretNotFound` or `SecretKeyNotFound` (the API-key reference), `RulesSourceNotFound`, `RulesKeyNotFound`, `RulesSourceInvalid` or `RulesTooLarge` (`spec.ids.rules`) |
+| `ConfigValid` | `True` (`Rendered`) when the spec renders to a Synapse configuration. `False` carries `InvalidConfig` (a refused key, an entry that is not an address, bad text), `InvalidVolumes` (a volume or mount the operator refuses), `SecretNotFound` or `SecretKeyNotFound` (the API-key reference), `RulesSourceNotFound`, `RulesKeyNotFound`, `RulesSourceInvalid` or `RulesTooLarge` (`spec.ids.rules`), `CheckConfigFailed`, `CheckPending`, `CheckConfigNotRun` or `CheckImageNotPulled` (the configuration check) |
 | `Ready` | The DaemonSet runs the spec as it is written |
 | `ClusterIDMatches` | Advisory. Present only with `spec.platform.identity.enabled: true`, and only when a cluster id is in play. `True` with `Matches` (`spec.platform.identity.cluster` equals the operator's id) or `FromOperator` (the agent takes the operator's id). `False` with `Mismatch`: the two differ, or the agent sets an id and the operator has none, so the producers upload to another path than the agent reads. Never touches `Ready` |
 | `EastWestObserved` | Advisory. Present only with `spec.platform.identity.enabled: true`. `True` with `Observing`: the rendered configuration names a non-blank `capture.observe_interfaces` entry. `False` with `NothingObserved`: `spec.hostNetwork` is `false`, `capture.enabled` is `false`, or `observe_interfaces` is empty. The message says what to change. It reads the rendered configuration, not the node. Never touches `Ready` |

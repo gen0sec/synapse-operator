@@ -504,7 +504,7 @@ func main() {
 	}
 
 	if agentController {
-		if err = controllers.SetupAgentControllers(mgr, clusterID); err != nil {
+		if err = controllers.SetupAgentControllers(mgr, clusterID, jobsMissing); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SynapseAgent")
 			os.Exit(1)
 		}

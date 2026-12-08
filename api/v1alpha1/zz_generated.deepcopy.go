@@ -734,6 +734,11 @@ func (in *SynapseAgentSpec) DeepCopyInto(out *SynapseAgentSpec) {
 		*out = make([]v1.LocalObjectReference, len(*in))
 		copy(*out, *in)
 	}
+	if in.ConfigCheck != nil {
+		in, out := &in.ConfigCheck, &out.ConfigCheck
+		*out = new(ConfigCheckSpec)
+		**out = **in
+	}
 	in.Resources.DeepCopyInto(&out.Resources)
 	if in.NodeSelector != nil {
 		in, out := &in.NodeSelector, &out.NodeSelector
@@ -840,6 +845,11 @@ func (in *SynapseAgentStatus) DeepCopyInto(out *SynapseAgentStatus) {
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
+	}
+	if in.ConfigCheck != nil {
+		in, out := &in.ConfigCheck, &out.ConfigCheck
+		*out = new(ConfigCheckStatus)
+		**out = **in
 	}
 }
 

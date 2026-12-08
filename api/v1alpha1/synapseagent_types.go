@@ -57,6 +57,14 @@ type SynapseAgentSpec struct {
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
+	// ConfigCheck sets whether Synapse checks a configuration before the
+	// agent pods are given it. Unset is IfPossible. A change that reaches
+	// running pods without a restart, such as HOME_NET or the rules, is not
+	// checked.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckSpec `json:"configCheck,omitempty"`
+
 	// Resources are the compute resources of the agent container.
 	//
 	// +optional
@@ -480,6 +488,12 @@ type SynapseAgentStatus struct {
 	//
 	// +optional
 	ConfigHash string `json:"configHash,omitempty"`
+
+	// ConfigCheck is the last finished configuration check. It is not set
+	// while the check is off.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckStatus `json:"configCheck,omitempty"`
 
 	// DesiredNumberScheduled is the number of nodes that should run an agent
 	// pod.
