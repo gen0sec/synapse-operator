@@ -251,6 +251,10 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
 - **Ingresses and, where its CRDs are installed, the Gateway API.** See [below](#gateway-api-for-a-synapseproxy) for what of it is served.
 - **Not together with `--ingress-mode` or `--config-sync`** in one operator process.
 - **With `--namespace`, only that namespace is seen.** A proxy elsewhere is not run, and an Ingress elsewhere is not served, whatever its class; nothing reports either.
+- **Synapse 0.8.10 changes three behaviours that a `SynapseProxy` meets.**
+  - A route whose servers are all down answers `503`. It no longer falls through to a shorter route such as `/`. The body is the `error` response page when one is set, and the text `503 Service Unavailable` otherwise. Synapse counts each such answer in `synapse_route_all_down_total{host,route}`. If you relied on the fall-through as a fail-over, list the fail-over servers in the route itself.
+  - Without `HOME_NET`, Synapse counts `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` as home. The operator renders no `HOME_NET` for a `SynapseProxy`, so this applies to every one. A rule such as `ids.src_home_net == 1` now matches private sources too, and a rule written for internet sources only (`ids.src_home_net == 0`) no longer matches them. To decide it yourself, set `ids.address_vars.HOME_NET` in `spec.config`. The operator does not own that key on a `SynapseProxy`. Synapse's own default is written `[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]`.
+  - A `force_https` redirect answers `308` to a method other than GET and HEAD, which keep `301`, so a client repeats a POST as a POST. `:443` is left out of the `Location` header.
 
 ### Gateway API for a `SynapseProxy`
 
@@ -440,6 +444,8 @@ Where the `SynapseProxy` controller is installed too, `config/proxy-controller` 
 - **Rule tags.** `spec.tags` and `spec.excludeTags` render Synapse's top-level `tags` and `exclude_tags`. The agent then loads only the platform rules whose tags match; an untagged rule always loads. A selector is 1 to 64 characters of `a-z`, `0-9`, `_` and `-`, and MAY end in `*` to match a prefix (`web-*`). Each list holds up to 64 selectors. An empty list means no filter. A selector that is well formed but matches no tag is accepted, and the agent then loads only the untagged rules: a typo silently drops every tagged rule. Check the rule match counts Synapse reports after a change. An exclude never removes an untagged rule. They need Synapse 0.8.10 or newer; the operator does not check the image version. A change rolls the DaemonSet.
 - **With `--namespace`, only that namespace is seen.** An agent elsewhere is not run, and nothing reports it. The agent controller caches Secrets whole and ConfigMaps as metadata only. It reads a rule ConfigMap from the API server at each reconcile. The computed HOME_NET counts only the LoadBalancer Services of that namespace.
 - **The agent owns three objects:** the Secret `<name>-config`, the ServiceAccount `<name>` and the DaemonSet `<name>`. Each has an owner reference to the agent, and they go with it.
+- **Synapse 0.8.10 needs a newer kernel for the BPF firewall on some hosts.** On an architecture other than x86-64, the BPF firewall refuses to load below Linux 5.17. Nodes of such an architecture MUST run a kernel from 5.17 or later. On x86-64 the supported kernels are 5.10 LTS and later.
+- **Synapse 0.8.10 without `HOME_NET` counts the private ranges as home.** The operator always renders `HOME_NET` for a `SynapseAgent`, from `spec.ids.homeNet` or from the cluster, so this default does not apply to it.
 
 ### Custom IDS rules
 
@@ -489,6 +495,7 @@ spec:
   - **`hotReload` is for development only.** In the operator the snippet files are a copy mounted from the config Secret, so the watcher has nothing useful to follow. A change reaches the pods through a roll.
 - **The ConfigMap is trusted code.** Whoever can edit it runs Lua in the privileged, host-network agent on every selected node. Give it the same RBAC as the SynapseAgent itself, and use a dedicated ConfigMap in a namespace only agent admins can write. Synapse's sandbox bounds a buggy script, not a hostile one.
 - **The files pass Synapse's vetting.** A mounted Secret file is owned by root and is not world-writable.
+- **Two `axon.ctx` fields can be nil since Synapse 0.8.10.** `axon.ctx.direction` is `client_to_server` for a SYN, a ClientHello or an HTTP request, `server_to_client` for a SYN-ACK or a ServerHello, and nil for any other frame. `axon.ctx.ja4` and `axon.ctx.ja4t` are nil for a connection whose fingerprint is only borrowed from another connection of the same address. Check for nil before you compare the value or use it as a string. A string operation on nil raises, and the snippet then gives no verdict.
 
 ### EVE log
 
@@ -599,6 +606,8 @@ The two `policy_edges` defaults apply only when `spec.platform.policyEdges.enabl
 - Every `capture` key except the four `observe_*` keys above.
 
 Keys with a typed field are refused in `spec.config`: `platform.identity.enabled`, `platform.identity.cluster`, `platform.policy_edges.enabled` (when `spec.platform.policyEdges.enabled` is set) and the `observe_*` keys the preset or a typed field writes.
+
+**Detections.** Synapse 0.8.10 runs a built-in lateral-movement rule pack by default. Its twelve rules only log. Nine of them stay silent without `east_west.baseline`. To turn the pack off, set `spec.config.east_west.detections.enabled: false`.
 
 **Checking it.** Two advisory conditions say whether the setup is sound. Neither touches `Ready`, and neither looks at what Synapse does at run time. Both are absent unless `spec.platform.identity.enabled` is `true`. See Status for the reasons.
 
