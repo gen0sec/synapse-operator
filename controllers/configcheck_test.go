@@ -31,7 +31,7 @@ func testCheckInput() checkInput {
 			MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"a"}}},
 		}}},
 	}}
-	return proxyCheckInput(p, testConfigSecret, "0123456789abcdef", "k-secret", "")
+	return proxyCheckInput(p, testConfigSecret, "0123456789abcdef", "k-secret", "", nil)
 }
 
 func volume(t *testing.T, pod corev1.PodSpec, name string) corev1.Volume {
