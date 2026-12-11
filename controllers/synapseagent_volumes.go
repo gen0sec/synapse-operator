@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -17,7 +18,8 @@ import (
 // spec.volumes or spec.volumeMounts break a rule.
 const ReasonInvalidVolumes = "InvalidVolumes"
 
-// agentReservedVolumes are the volume names the operator sets up itself.
+// agentReservedVolumes are the volume names the operator always sets up.
+// agentReservedVolumeNames adds the ones that depend on the spec.
 var agentReservedVolumes = []string{"config", "data", "bpffs", "debugfs", "modules", "eve-log"}
 
 // agentReservedPaths are the paths the operator mounts. A user mount may not
@@ -26,12 +28,28 @@ var agentReservedPaths = []string{
 	agentConfigDir, agentDataDir, "/sys/fs/bpf", "/sys/kernel/debug", "/lib/modules", agentEveDir,
 }
 
+// agentReservedVolumeNames are the reserved names of an agent with this spec.
+func agentReservedVolumeNames(spec *synapsev1alpha1.SynapseAgentSpec) []string {
+	if agentBaselineOn(spec) {
+		return append(slices.Clone(agentReservedVolumes), agentBaselineVolume)
+	}
+	return agentReservedVolumes
+}
+
+// agentReservedMountPaths are the reserved paths of an agent with this spec.
+func agentReservedMountPaths(spec *synapsev1alpha1.SynapseAgentSpec) []string {
+	if agentBaselineOn(spec) {
+		return append(slices.Clone(agentReservedPaths), agentBaselineDir)
+	}
+	return agentReservedPaths
+}
+
 // validateAgentVolumes returns what is wrong with the user's volumes and
 // mounts, or "" when they are fine.
 func validateAgentVolumes(spec *synapsev1alpha1.SynapseAgentSpec) string {
 	declared := make(map[string]bool, len(spec.Volumes))
 	for _, v := range spec.Volumes {
-		for _, r := range agentReservedVolumes {
+		for _, r := range agentReservedVolumeNames(spec) {
 			if v.Name == r {
 				return fmt.Sprintf("spec.volumes: the name %q is used by the operator", v.Name)
 			}
@@ -59,7 +77,7 @@ func validateAgentVolumes(spec *synapsev1alpha1.SynapseAgentSpec) string {
 			return fmt.Sprintf("spec.volumeMounts: %q has mountPath %q, which is not an absolute path", m.Name, m.MountPath)
 		}
 		p := path.Clean(m.MountPath)
-		for _, r := range agentReservedPaths {
+		for _, r := range agentReservedMountPaths(spec) {
 			if pathsOverlap(p, r) {
 				return fmt.Sprintf("spec.volumeMounts: %q mounts at %q, which overlaps %s of the operator", m.Name, m.MountPath, r)
 			}

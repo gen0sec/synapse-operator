@@ -142,6 +142,44 @@ func TestValidateAgentVolumes(t *testing.T) {
 	}
 }
 
+func TestValidateAgentVolumes_EdgeBaselineIsReservedOnlyWhileOn(t *testing.T) {
+	user := func(b *synapsev1alpha1.EdgeBaselineSpec) *synapsev1alpha1.SynapseAgentSpec {
+		s := &synapsev1alpha1.SynapseAgentSpec{
+			Volumes:      []corev1.Volume{emptyDirVolume("edge-baseline"), emptyDirVolume("other")},
+			VolumeMounts: []corev1.VolumeMount{{Name: "other", MountPath: "/var/lib/synapse-baseline/x"}},
+		}
+		if b != nil {
+			s.EastWest = &synapsev1alpha1.AgentEastWestSpec{Baseline: b}
+		}
+		return s
+	}
+	for name, b := range map[string]*synapsev1alpha1.EdgeBaselineSpec{
+		"unset": nil, "empty east-west": {}, "off": {Enabled: false},
+	} {
+		if name == "empty east-west" {
+			s := user(nil)
+			s.EastWest = &synapsev1alpha1.AgentEastWestSpec{}
+			if got := validateAgentVolumes(s); got != "" {
+				t.Errorf("%s: refused: %s", name, got)
+			}
+			continue
+		}
+		if got := validateAgentVolumes(user(b)); got != "" {
+			t.Errorf("%s: refused: %s", name, got)
+		}
+	}
+
+	on := &synapsev1alpha1.EdgeBaselineSpec{Enabled: true}
+	if got := validateAgentVolumes(user(on)); !strings.Contains(got, `"edge-baseline"`) {
+		t.Errorf("volume name with the baseline on: %q, want it to name edge-baseline", got)
+	}
+	s := user(on)
+	s.Volumes = s.Volumes[1:]
+	if got := validateAgentVolumes(s); !strings.Contains(got, "/var/lib/synapse-baseline") {
+		t.Errorf("mount path with the baseline on: %q, want it to name /var/lib/synapse-baseline", got)
+	}
+}
+
 func TestAgent_VolumesRoundTrip(t *testing.T) {
 	e := newAgentEnv(t)
 	a := e.running(withVolumes(
@@ -211,16 +249,19 @@ func TestAgent_AddingAVolumeRollsTheTemplate(t *testing.T) {
 }
 
 func TestAgentDaemonSet_ReservedListsCoverTheBuilder(t *testing.T) {
-	ds := buildAgentDaemonSet(nodeAgent(func(s *synapsev1alpha1.SynapseAgentSpec) {
+	agent := nodeAgent(func(s *synapsev1alpha1.SynapseAgentSpec) {
 		s.HostNetwork = kptr.To(true)
 		s.Logging = &synapsev1alpha1.AgentLoggingSpec{Eve: &synapsev1alpha1.EveLogSpec{Enabled: true, Output: "file"}}
-	}), "h")
+		s.EastWest = &synapsev1alpha1.AgentEastWestSpec{Baseline: &synapsev1alpha1.EdgeBaselineSpec{Enabled: true}}
+	})
+	ds := buildAgentDaemonSet(agent, "h")
+	spec := &agent.Spec
 	names := map[string]bool{}
-	for _, n := range agentReservedVolumes {
+	for _, n := range agentReservedVolumeNames(spec) {
 		names[n] = true
 	}
 	paths := map[string]bool{}
-	for _, p := range agentReservedPaths {
+	for _, p := range agentReservedMountPaths(spec) {
 		paths[p] = true
 	}
 	built := map[string]bool{}

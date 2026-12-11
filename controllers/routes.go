@@ -91,8 +91,12 @@ type routeCfg struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
-	reqHeaders       []string
-	respHeaders      []string
+	// forwardedFor and circuitBreaker are the route's switches. Synapse's
+	// default is on; only false is written.
+	forwardedFor   *bool
+	circuitBreaker *bool
+	reqHeaders     []string
+	respHeaders    []string
 	// Headers the route adds a value to, as "Name: value" lines, and
 	// names of headers it removes.
 	reqAdd, respAdd       []string
@@ -125,8 +129,14 @@ type annSettings struct {
 	writeTimeout     *uint64
 	idleTimeout      *uint64
 	maxBodySize      *uint64
-	reqHeaders       []string
-	respHeaders      []string
+	// forwardedFor and circuitBreaker are what forwarded-for and
+	// circuit-breaker say. routeSwitchRefused lists each value that is
+	// neither true nor false, as `key: "value"`.
+	forwardedFor       *bool
+	circuitBreaker     *bool
+	routeSwitchRefused []string
+	reqHeaders         []string
+	respHeaders        []string
 	// serverAliases are extra hostnames the route should also answer on,
 	// programmed under each alias with the same backend + settings (first-
 	// writer-wins on alias collisions, same as primary-host conflicts).
@@ -149,6 +159,9 @@ type annSettings struct {
 	sticky              bool
 	// hsts is what the object's hsts annotations say about its hosts.
 	hsts hstsAnn
+	// pageSet is the response page set the object chooses for its hosts, ""
+	// for none.
+	pageSet string
 	// useRegex mirrors nginx `nginx.ingress.kubernetes.io/use-regex: "true"`:
 	// the Ingress's paths are POSIX regexes, rendered as synapse `match_expr`
 	// regex routes rather than longest-prefix paths.
@@ -210,7 +223,10 @@ type renderModel struct {
 	// passthroughHosts maps SNI → upstream "addr:port". FIRST-WRITER-WINS
 	// against both terminate hosts in `hosts` and other passthrough entries.
 	passthroughHosts map[string]string
-	sticky           bool
+	// defaultForwardedFor and defaultCircuitBreaker are the proxy-wide
+	// switches, for a route that does not say its own. nil ⇒ none.
+	defaultForwardedFor, defaultCircuitBreaker *bool
+	sticky                                     bool
 	// stickySecretFile is where the proxy mounts the signing key for sticky
 	// sessions. Empty, there is none and sticky sessions are not written.
 	stickySecretFile string
@@ -240,10 +256,17 @@ type renderModel struct {
 	caErr error
 	// defaultTLS is the proxy-wide `upstream_tls`.
 	defaultTLS *upstreamTLSCfg
+	// pages is the proxy-wide `response_pages`, nil for none; pageBytes is
+	// the size of its files, which are written beside the routes file.
+	pages     *responsePageSet
+	pageBytes int
 	// hsts is the proxy-wide `hsts`; hostHSTS is the policy of each host,
 	// from the first object to ask for one (see claimHSTS).
 	hsts     *hstsPolicy
 	hostHSTS map[string]hstsClaim
+	// hostPageSet is the response page set each host chose, from the first
+	// object of its owner to ask (see claimResponsePages).
+	hostPageSet map[string]pageSetClaim
 	// hostOwner is, by hostKey, the namespace of the first object to program
 	// a route on each host; settingSaid the refusals already told.
 	hostOwner   map[string]string
@@ -532,6 +555,8 @@ func (m *renderModel) addRoute(host, path string, servers []backend, a annSettin
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
+		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -876,6 +901,8 @@ func (m *renderModel) addRegexRoute(host, regex string, servers []backend, a ann
 		writeTimeout:     a.writeTimeout,
 		idleTimeout:      a.idleTimeout,
 		maxBodySize:      a.maxBodySize,
+		forwardedFor:     withDefault(a.forwardedFor, m.defaultForwardedFor),
+		circuitBreaker:   withDefault(a.circuitBreaker, m.defaultCircuitBreaker),
 		reqHeaders:       append(append([]string{}, a.reqHeaders...), extraReq...),
 		respHeaders:      append(append([]string{}, a.respHeaders...), extraResp...),
 		redirectStatus:   a.redirectStatus,
@@ -907,10 +934,12 @@ func (m *renderModel) addExprRoute(host, label, expr string, servers []backend, 
 		return false
 	}
 	m.hosts[host][label] = &routeCfg{
-		servers:     servers,
-		reqHeaders:  slices.Clone(extraReq),
-		respHeaders: slices.Clone(extraResp),
-		matchExpr:   expr,
+		servers:        servers,
+		reqHeaders:     slices.Clone(extraReq),
+		respHeaders:    slices.Clone(extraResp),
+		matchExpr:      expr,
+		forwardedFor:   m.defaultForwardedFor,
+		circuitBreaker: m.defaultCircuitBreaker,
 	}
 	return true
 }
@@ -1147,6 +1176,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	var s annSettings
 	s.upstreamTLS = parseUpstreamTLS(ann)
 	s.hsts = parseHSTS(ann)
+	s.pageSet = strings.TrimSpace(ann[annPrefix+"response-pages"])
 
 	// backend-protocol: HTTPS ⇒ TLS to upstream. synapse-compat key
 	// first, then nginx-compat.
@@ -1188,6 +1218,7 @@ func parseAnnotations(ann map[string]string) annSettings {
 	if v, ok := get("disable-access-log"); ok {
 		s.disableAccessLog = parseBool(v)
 	}
+	s.forwardedFor, s.circuitBreaker, s.routeSwitchRefused = parseRouteSwitches(ann)
 	if v, ok := get("connect-timeout"); ok {
 		s.connectTimeout = parseUint(v)
 	}
@@ -1330,6 +1361,9 @@ func renderUpstreamsV2(m *renderModel) string {
 		b.WriteString("upstream_tls:\n")
 		writeUpstreamTLSFields(&b, "  ", t)
 	}
+	if m.pages != nil {
+		writeResponsePages(&b, m.pages)
+	}
 
 	// Stable iteration: terminate hosts first (sorted), then passthrough
 	// hosts (sorted). Single emission per host. Deterministic output
@@ -1370,6 +1404,11 @@ func renderUpstreamsV2(m *renderModel) string {
 		}
 		if c, ok := m.hostHSTS[h]; ok {
 			writeHSTS(&b, "    ", c.policy)
+		}
+		if c, ok := m.hostPageSet[h]; ok && m.pages != nil {
+			if set := m.pages.set(c.set); set != nil {
+				writeHostResponsePages(&b, "    ", set)
+			}
 		}
 		paths := m.hosts[h]
 		pathKeys := make([]string, 0, len(paths))
@@ -1447,7 +1486,7 @@ func writeRouteV2(b *strings.Builder, rc *routeCfg) {
 	default:
 		b.WriteString("        ssl_enabled: false\n")
 	}
-	if t := rc.upstreamTLS; t != nil {
+	if t := rc.upstreamTLS; t != nil && (t.verify != nil || t.sni != "" || t.ca != "") {
 		b.WriteString("        upstream_tls:\n")
 		writeUpstreamTLSFields(b, "          ", t)
 	}
@@ -1465,6 +1504,14 @@ func writeRouteV2(b *strings.Builder, rc *routeCfg) {
 	}
 	if rc.maxBodySize != nil {
 		fmt.Fprintf(b, "        max_body_size: %d\n", *rc.maxBodySize)
+	}
+	// Only false is written: the keys are unknown to a Synapse older than
+	// 0.8.10, and true is what it does without them.
+	if rc.forwardedFor != nil && !*rc.forwardedFor {
+		b.WriteString("        forwarded_for: false\n")
+	}
+	if rc.circuitBreaker != nil && !*rc.circuitBreaker {
+		b.WriteString("        circuit_breaker: false\n")
 	}
 	if rc.redirectStatus != nil && rc.redirectLocation != "" {
 		fmt.Fprintf(b, "        redirect:\n          status: %d\n          location: %q\n",
@@ -1557,4 +1604,30 @@ func defaultSNI(ns, svc, clusterDomain string) string {
 		return name
 	}
 	return ""
+}
+
+// withDefault is what a route says of a switch, or else what the proxy says.
+func withDefault(own, proxy *bool) *bool {
+	if own != nil {
+		return own
+	}
+	return proxy
+}
+
+// parseRouteSwitches reads the forwarded-for and circuit-breaker annotations.
+// A value that is not true or false is left unset and returned in refused.
+func parseRouteSwitches(ann map[string]string) (forwardedFor, circuitBreaker *bool, refused []string) {
+	for _, sw := range []struct {
+		key string
+		dst **bool
+	}{{"forwarded-for", &forwardedFor}, {"circuit-breaker", &circuitBreaker}} {
+		if v, ok := ann[annPrefix+sw.key]; ok {
+			if b := parseBool(v); b != nil {
+				*sw.dst = b
+			} else {
+				refused = append(refused, fmt.Sprintf("%s%s: %q", annPrefix, sw.key, v))
+			}
+		}
+	}
+	return forwardedFor, circuitBreaker, refused
 }

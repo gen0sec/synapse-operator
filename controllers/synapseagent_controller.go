@@ -2,7 +2,12 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,6 +70,20 @@ type SynapseAgentReconciler struct {
 	RuleReader client.Reader
 	// ClusterID is the operator's cluster id.
 	ClusterID string
+	// Checker has Synapse check a configuration before the agent pods are
+	// given it. Nil means no check.
+	Checker Checker
+	// NoJobs is set when the operator may not use Jobs, and the controller
+	// does not watch them.
+	NoJobs bool
+	// Reader reads the cleanup Jobs and the agent's pods live. Nil means
+	// Client.
+	Reader client.Reader
+	// CleanupImage is the image of the pods that remove the baseline file.
+	// Empty means DefaultBaselineCleanupImage.
+	CleanupImage string
+	// Now is the clock of the cleanup timeout. Nil means time.Now.
+	Now func() time.Time
 }
 
 func (r *SynapseAgentReconciler) ruleReader() client.Reader {
@@ -89,6 +108,10 @@ type agentOutcome struct {
 	eastWestKnown bool
 	configHash    string
 	requeue       time.Duration
+	// recordCheck says that configCheck, which may be nil, replaces
+	// status.configCheck.
+	recordCheck bool
+	configCheck *synapsev1alpha1.ConfigCheckStatus
 }
 
 func (o *agentOutcome) invalid(reason, message string) {
@@ -110,8 +133,12 @@ func (r *SynapseAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	if !agent.DeletionTimestamp.IsZero() {
-		// Everything the agent owns goes with it.
-		return ctrl.Result{}, nil
+		// Everything the agent owns goes with it. What stays on the nodes is
+		// removed first when the agent asks for that.
+		return r.finalize(ctx, &agent)
+	}
+	if err := r.syncCleanupFinalizer(ctx, &agent); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	outcome, err := r.reconcile(ctx, &agent)
@@ -157,6 +184,15 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
+	snippets, reason, message, err := resolveSnippetFiles(ctx, r.ruleReader(), agent)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
 	// A typed homeNet is rendered as it is written; the cluster is read only
 	// when there is none.
 	homeNet := ""
@@ -171,12 +207,12 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
-	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules)})
+	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules), SnippetFiles: agentRuleFileNames(snippets)})
 	if err != nil {
 		o.invalid(ReasonInvalidConfig, err.Error())
 		return o, nil
 	}
-	if reason, message := checkAgentSecretSize(cfg.YAML, rules); reason != "" {
+	if reason, message := checkAgentSecretSize(cfg.YAML, rules, snippets); reason != "" {
 		o.invalid(reason, message)
 		return o, nil
 	}
@@ -187,7 +223,7 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 	o.eastWest, o.eastWestKnown = eastWestCondition(agent, cfg.YAML), true
 
 	objects := []client.Object{
-		buildAgentConfigSecret(agent, cfg.YAML, rules...),
+		buildAgentConfigSecret(agent, cfg.YAML, append(slices.Clone(rules), snippets...)...),
 		buildAgentServiceAccount(agent),
 		buildAgentDaemonSet(agent, cfg.RestartHash),
 	}
@@ -202,6 +238,13 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 			o.requeue = collisionRetry
 			return o, nil
 		}
+	}
+	// The check comes last before the first write, so that a refused or
+	// pending config leaves the Secret and the DaemonSet as they are.
+	if held, err := r.checkConfig(ctx, agent, o, cfg.RestartHash, apiKey, objects[0].(*corev1.Secret).Data); err != nil {
+		return nil, err
+	} else if held {
+		return o, nil
 	}
 	var appliedGeneration int64
 	for _, obj := range objects {
@@ -232,6 +275,117 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		o.notReady(reason, message)
 	}
 	return o, nil
+}
+
+// checkConfig has Synapse check the candidate configuration. It reports
+// whether the config is held back: the outcome then says why, and the
+// running Secret and DaemonSet stay as they are.
+//
+// The key is the image and the RestartHash. A change Synapse reloads on its
+// own is not checked: it has no startup to refuse it, and the Secret is
+// written in place as before.
+func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapsev1alpha1.SynapseAgent, o *agentOutcome, restartHash, apiKey string, data map[string][]byte) (bool, error) {
+	if r.Checker == nil {
+		return false, nil
+	}
+	policy := checkPolicy(agent.Spec.ConfigCheck)
+	d, err := decideCheck(ctx, r.Checker, agentCheckInput(agent, restartHash, apiKey, policy, data), agent.Status.ConfigCheck,
+		meta.FindStatusCondition(agent.Status.Conditions, ConditionConfigValid))
+	if err != nil {
+		return false, err
+	}
+	o.recordCheck, o.configCheck = d.Record, d.Status
+	if d.Invalid {
+		o.invalid(ReasonCheckConfigFailed, d.Message)
+	} else if d.Reason != "" {
+		o.configValid = d.Valid()
+		o.notReady(d.Reason, d.Message)
+	}
+	o.requeue = d.Requeue
+	if d.Event != "" && r.Recorder != nil {
+		r.Recorder.Event(agent, corev1.EventTypeWarning, ReasonCheckConfigNotRun, d.Event)
+	}
+	return d.Held, nil
+}
+
+// agentCheckInput is what checks the agent's candidate config. The check pod
+// sees the whole candidate config, in a Secret of its own at the config path,
+// and the user's ConfigMap and Secret volumes and the configMap, secret and
+// downwardAPI sources of their projected volumes, read-only. It runs as root,
+// like the agent that reads the same files, but with no capabilities, no
+// hostPath, no host namespaces and no privilege. A projection of a service
+// account token, a trust bundle or a pod certificate is left out: the pod
+// runs under another identity than the agent's.
+//
+// A user volume that is mounted and that the check cannot have is named in
+// Unmirrored. The volumes and mounts that are mirrored are part of the key,
+// because they decide what Synapse reads.
+func agentCheckInput(a *synapsev1alpha1.SynapseAgent, restartHash, apiKey string, policy synapsev1alpha1.ConfigCheckPolicy, data map[string][]byte) checkInput {
+	var volumes []corev1.Volume
+	whole := map[string]bool{}   // mirrored as the user wrote it
+	partial := map[string]bool{} // mirrored without some sources
+	for _, v := range a.Spec.Volumes {
+		switch {
+		case v.ConfigMap != nil || v.Secret != nil:
+			volumes = append(volumes, v)
+			whole[v.Name] = true
+		case v.Projected != nil:
+			p := v.Projected.DeepCopy()
+			p.Sources = slices.DeleteFunc(p.Sources, func(src corev1.VolumeProjection) bool {
+				return src.ConfigMap == nil && src.Secret == nil && src.DownwardAPI == nil
+			})
+			if len(p.Sources) == len(v.Projected.Sources) {
+				volumes = append(volumes, v)
+				whole[v.Name] = true
+			} else if len(p.Sources) > 0 {
+				v.Projected = p
+				volumes = append(volumes, v)
+				partial[v.Name] = true
+			}
+		}
+	}
+	var mounts []corev1.VolumeMount
+	var unmirrored []string
+	for _, m := range a.Spec.VolumeMounts {
+		if whole[m.Name] || partial[m.Name] {
+			m.ReadOnly = true
+			mounts = append(mounts, m)
+		}
+	}
+	for _, v := range a.Spec.Volumes {
+		mounted := slices.ContainsFunc(a.Spec.VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == v.Name })
+		if mounted && !whole[v.Name] {
+			unmirrored = append(unmirrored, v.Name)
+		}
+	}
+	return checkInput{
+		Owner: a, Kind: "SynapseAgent", Image: a.Spec.Image, APIKey: apiKey, Policy: policy,
+		ConfigHash: restartHash + "/" + agentMountsHash(volumes, mounts, unmirrored), Generation: a.Generation,
+		RunAsRoot:        true,
+		Unmirrored:       unmirrored,
+		ImagePullSecrets: a.Spec.ImagePullSecrets, NodeSelector: agentNodeSelector(&a.Spec),
+		Tolerations: agentTolerations(&a.Spec), Affinity: a.Spec.Affinity,
+		Args:    []string{"--config", path.Join(agentConfigDir, agentConfigKey), "--check-config"},
+		Volumes: volumes, Mounts: mounts,
+		Companion: func(m metav1.ObjectMeta) client.Object {
+			return &corev1.Secret{ObjectMeta: m, Type: corev1.SecretTypeOpaque, Data: data}
+		},
+		CompanionVolume: "config", CompanionMountPath: agentConfigDir,
+	}
+}
+
+// agentMountsHash identifies what the check mounts, and what it cannot.
+func agentMountsHash(volumes []corev1.Volume, mounts []corev1.VolumeMount, unmirrored []string) string {
+	raw, err := json.Marshal(struct {
+		Volumes    []corev1.Volume
+		Mounts     []corev1.VolumeMount
+		Unmirrored []string
+	}{volumes, mounts, unmirrored})
+	if err != nil {
+		return "unhashable"
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // clusterIDCondition compares the cluster id the agent reports with the
@@ -321,6 +475,9 @@ func (r *SynapseAgentReconciler) writeStatus(ctx context.Context, agent *synapse
 	if o.configHash != "" {
 		status.ConfigHash = o.configHash
 	}
+	if o.recordCheck {
+		status.ConfigCheck = o.configCheck
+	}
 	for _, c := range []metav1.Condition{o.configValid, o.ready} {
 		c.ObservedGeneration = agent.Generation
 		meta.SetStatusCondition(&status.Conditions, c)
@@ -368,7 +525,7 @@ func (r *SynapseAgentReconciler) writeStatus(ctx context.Context, agent *synapse
 	if o.ready.Reason != previousReason && r.Recorder != nil {
 		eventType := corev1.EventTypeNormal
 		switch o.ready.Reason {
-		case ReasonConfigInvalid, ReasonNameCollision:
+		case ReasonConfigInvalid, ReasonNameCollision, ReasonCheckConfigNotRun, ReasonCheckImageNotPulled:
 			eventType = corev1.EventTypeWarning
 		}
 		r.Recorder.Event(agent, eventType, o.ready.Reason, o.ready.Message)

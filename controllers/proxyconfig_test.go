@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/yaml"
 
@@ -132,6 +133,18 @@ func TestRenderProxyConfig_Golden(t *testing.T) {
 				{Name: "https", Port: 443, Protocol: "TLS", TCPMSS: &mss},
 			}
 		})},
+		"tags": {Proxy: proxyForConfig(proxyWithTags([]string{"web-*", "db"}, []string{"canary"}))},
+		"server": {Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
+			threads, ws, pool, tasks := intstr.FromInt32(8), false, int32(512), int32(4)
+			s.Server = &synapsev1alpha1.ProxyServerSpec{
+				Threads: &threads, WorkStealing: &ws, UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks,
+			}
+		})},
+		"snippet": {
+			Proxy:              proxyForConfig(withProxySnippet("access-snips", "flow-snips", []string{"a.lua", "b.lua"}, []string{"f.lua"})),
+			AccessSnippetFiles: []string{"axon.access.0.a.0123456789ab.lua", "axon.access.1.b.ba9876543210.lua"},
+			FlowSnippetFiles:   []string{"axon.flow.0.f.00ff00ff00ff.lua"},
+		},
 		// Values that a careless YAML round trip would change.
 		"scalars-survive": {Proxy: proxyForConfig(rawConfig(`{
 			"proxy": {"tunnel_max_bytes": 18446744073709551615, "tunnel_max_lifetime_secs": 9007199254740993},
@@ -401,24 +414,30 @@ func TestRenderProxyConfig_RawConfigMergesOverDefaults(t *testing.T) {
 // renderer's own table without a matching change here fails the test.
 func TestRenderProxyConfig_RefusesKeysItOwns(t *testing.T) {
 	owned := map[string]string{
-		"mode":                            `"proxy"`,
-		"daemon.enabled":                  `false`,
-		"proxy.listeners":                 `[]`,
-		"proxy.address_http":              `"0.0.0.0:80"`,
-		"proxy.address_tls":               `"0.0.0.0:443"`,
-		"proxy.certificates":              `"/certs"`,
-		"proxy.upstream.conf":             `"/x/upstreams.yaml"`,
-		"proxy.enabled":                   `false`,
-		"proxy.acme":                      `{"enabled": true}`,
-		"firewall.ids":                    `{"enforce_block": false}`,
-		"proxy.internal_services.enabled": `false`,
-		"proxy.tls_grade":                 `"unsafe"`,
-		"proxy.trusted_proxies":           `["0.0.0.0/0"]`,
-		"proxy.protocol":                  `{"enabled": true}`,
-		"logging.level":                   `"trace"`,
-		"platform.api_key":                `"plaintext"`,
-		"pingora":                         `{}`,
-		"arxignis":                        `{}`,
+		"mode":                                      `"proxy"`,
+		"daemon.enabled":                            `false`,
+		"proxy.listeners":                           `[]`,
+		"proxy.address_http":                        `"0.0.0.0:80"`,
+		"proxy.address_tls":                         `"0.0.0.0:443"`,
+		"proxy.certificates":                        `"/certs"`,
+		"proxy.upstream.conf":                       `"/x/upstreams.yaml"`,
+		"proxy.enabled":                             `false`,
+		"proxy.acme":                                `{"enabled": true}`,
+		"firewall.ids":                              `{"enforce_block": false}`,
+		"proxy.internal_services.enabled":           `false`,
+		"proxy.tls_grade":                           `"unsafe"`,
+		"proxy.trusted_proxies":                     `["0.0.0.0/0"]`,
+		"proxy.protocol":                            `{"enabled": true}`,
+		"proxy.server.threads":                      `4`,
+		"proxy.server.work_stealing":                `false`,
+		"proxy.server.upstream_keepalive_pool_size": `10`,
+		"proxy.server.listener_tasks_per_fd":        `2`,
+		"tags":                                      `["a"]`,
+		"exclude_tags":                              `["a"]`,
+		"logging.level":                             `"trace"`,
+		"platform.api_key":                          `"plaintext"`,
+		"pingora":                                   `{}`,
+		"arxignis":                                  `{}`,
 	}
 
 	var tablePaths []string
@@ -584,6 +603,11 @@ func TestRenderProxyConfig_HashTracksTheRenderedConfigOnly(t *testing.T) {
 		"a typed field":   {APIKey: "k-1", Proxy: proxyForConfig(withKey, func(s *synapsev1alpha1.SynapseProxySpec) { s.Logging = &synapsev1alpha1.LoggingSpec{Level: "debug"} })},
 		"raw config":      {APIKey: "k-1", Proxy: proxyForConfig(withKey, rawConfig(`{"proxy": {"h2c": false}}`))},
 		"the API key":     {APIKey: "k-2", Proxy: proxyForConfig(withKey)},
+		"tags":            {APIKey: "k-1", Proxy: proxyForConfig(withKey, proxyWithTags([]string{"web"}, nil))},
+		"exclude tags":    {APIKey: "k-1", Proxy: proxyForConfig(withKey, proxyWithTags(nil, []string{"web"}))},
+		"a CPU request without a limit": {APIKey: "k-1", Proxy: proxyForConfig(withKey, func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+		})},
 	}
 	for name, in := range moves {
 		if got := renderOK(t, in).Hash; got == base {
@@ -600,7 +624,9 @@ func TestRenderProxyConfig_HashTracksTheRenderedConfigOnly(t *testing.T) {
 		},
 		"scheduling": func(s *synapsev1alpha1.SynapseProxySpec) {
 			s.NodeSelector = map[string]string{"edge": "true"}
+			// With a CPU limit, the request does not set proxy.server.threads.
 			s.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+			s.Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
 		},
 	}
 	for name, mutate := range stays {
@@ -782,4 +808,148 @@ func TestRenderProxyConfig_ErrorsComeInAStableOrder(t *testing.T) {
 			t.Fatalf("the same spec reported its errors in a different order:\n%v\nvs\n%v", first, again)
 		}
 	}
+}
+
+func proxyWithTags(tags, exclude []string) func(*synapsev1alpha1.SynapseProxySpec) {
+	return func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.Tags = tags
+		s.ExcludeTags = exclude
+	}
+}
+
+func TestRenderProxyConfig_Tags(t *testing.T) {
+	tree := func(mutate ...func(*synapsev1alpha1.SynapseProxySpec)) map[string]any {
+		var tr map[string]any
+		if err := yaml.Unmarshal(renderOK(t, ProxyConfigInput{Proxy: proxyForConfig(mutate...)}).YAML, &tr); err != nil {
+			t.Fatal(err)
+		}
+		return tr
+	}
+
+	t.Run("unset renders neither key", func(t *testing.T) {
+		tr := tree()
+		wantAbsent(t, tr, "tags")
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("empty lists render neither key", func(t *testing.T) {
+		tr := tree(proxyWithTags([]string{}, []string{}))
+		wantAbsent(t, tr, "tags")
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("tags alone", func(t *testing.T) {
+		tr := tree(proxyWithTags([]string{"web-*", "db"}, nil))
+		wantList(t, tr, "tags", []any{"web-*", "db"})
+		wantAbsent(t, tr, "exclude_tags")
+	})
+	t.Run("exclude tags alone", func(t *testing.T) {
+		tr := tree(proxyWithTags(nil, []string{"canary"}))
+		wantAbsent(t, tr, "tags")
+		wantList(t, tr, "exclude_tags", []any{"canary"})
+	})
+}
+
+func TestRenderProxyConfig_Server(t *testing.T) {
+	cpu := func(requests, limits string) func(*synapsev1alpha1.SynapseProxySpec) {
+		return func(s *synapsev1alpha1.SynapseProxySpec) {
+			if requests != "" {
+				s.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(requests)}
+			}
+			if limits != "" {
+				s.Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(limits)}
+			}
+		}
+	}
+	server := func(f func(*synapsev1alpha1.ProxyServerSpec)) func(*synapsev1alpha1.SynapseProxySpec) {
+		return func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.Server = &synapsev1alpha1.ProxyServerSpec{}
+			f(s.Server)
+		}
+	}
+	i32 := func(n int32) *int32 { return &n }
+	thr := func(v intstr.IntOrString) *intstr.IntOrString { return &v }
+	bl := func(b bool) *bool { return &b }
+
+	keys := []string{"threads", "work_stealing", "upstream_keepalive_pool_size", "listener_tasks_per_fd"}
+	cases := []struct {
+		name  string
+		muts  []func(*synapsev1alpha1.SynapseProxySpec)
+		want  map[string]string // leaf key to fmt.Sprint of the value; others absent
+		isInt string            // leaf key that MUST be an int64
+	}{
+		{name: "unset renders nothing", want: map[string]string{}},
+		{name: "an empty server renders nothing", muts: []func(*synapsev1alpha1.SynapseProxySpec){server(func(*synapsev1alpha1.ProxyServerSpec) {})}, want: map[string]string{}},
+		{name: "threads alone", muts: []func(*synapsev1alpha1.SynapseProxySpec){server(func(s *synapsev1alpha1.ProxyServerSpec) { s.Threads = thr(intstr.FromInt32(6)) })},
+			want: map[string]string{"threads": "6"}, isInt: "threads"},
+		{name: "threads auto", muts: []func(*synapsev1alpha1.SynapseProxySpec){server(func(s *synapsev1alpha1.ProxyServerSpec) { s.Threads = thr(intstr.FromString("auto")) })},
+			want: map[string]string{"threads": "auto"}},
+		{name: "workStealing false alone", muts: []func(*synapsev1alpha1.SynapseProxySpec){server(func(s *synapsev1alpha1.ProxyServerSpec) { s.WorkStealing = bl(false) })},
+			want: map[string]string{"work_stealing": "false"}},
+		{name: "pool alone", muts: []func(*synapsev1alpha1.SynapseProxySpec){server(func(s *synapsev1alpha1.ProxyServerSpec) { s.UpstreamKeepalivePoolSize = i32(300) })},
+			want: map[string]string{"upstream_keepalive_pool_size": "300"}, isInt: "upstream_keepalive_pool_size"},
+		{name: "tasks alone", muts: []func(*synapsev1alpha1.SynapseProxySpec){server(func(s *synapsev1alpha1.ProxyServerSpec) { s.ListenerTasksPerFD = i32(3) })},
+			want: map[string]string{"listener_tasks_per_fd": "3"}, isInt: "listener_tasks_per_fd"},
+		{name: "all four", muts: []func(*synapsev1alpha1.SynapseProxySpec){server(func(s *synapsev1alpha1.ProxyServerSpec) {
+			s.Threads, s.WorkStealing, s.UpstreamKeepalivePoolSize, s.ListenerTasksPerFD = thr(intstr.FromInt32(2)), bl(true), i32(64), i32(8)
+		})}, want: map[string]string{"threads": "2", "work_stealing": "true", "upstream_keepalive_pool_size": "64", "listener_tasks_per_fd": "8"}},
+		{name: "a CPU request without a limit rounds up", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("1500m", "")},
+			want: map[string]string{"threads": "2"}, isInt: "threads"},
+		{name: "a small request rounds up to 1", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("500m", "")},
+			want: map[string]string{"threads": "1"}},
+		{name: "a whole request is kept", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("4", "")},
+			want: map[string]string{"threads": "4"}},
+		{name: "a request above 1024 is capped", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("2000", "")},
+			want: map[string]string{"threads": "1024"}},
+		{name: "a request whose milli value overflows is capped", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("9223372036854775", "")},
+			want: map[string]string{"threads": "1024"}},
+		{name: "a request of the largest int64 is capped", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("9223372036854775807", "")},
+			want: map[string]string{"threads": "1024"}},
+		{name: "a request of 1e19 is capped", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("10000000000000000000", "")},
+			want: map[string]string{"threads": "1024"}},
+		{name: "a request with a limit renders nothing", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("1500m", "2")}, want: map[string]string{}},
+		{name: "a limit alone renders nothing", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("", "2")}, want: map[string]string{}},
+		{name: "a zero request renders nothing", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("0", "")}, want: map[string]string{}},
+		{name: "an explicit value beats the request", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("4", ""),
+			server(func(s *synapsev1alpha1.ProxyServerSpec) { s.Threads = thr(intstr.FromInt32(3)) })},
+			want: map[string]string{"threads": "3"}},
+		{name: "explicit auto beats the request", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("4", ""),
+			server(func(s *synapsev1alpha1.ProxyServerSpec) { s.Threads = thr(intstr.FromString("auto")) })},
+			want: map[string]string{"threads": "auto"}},
+		{name: "other fields do not stop the request default", muts: []func(*synapsev1alpha1.SynapseProxySpec){cpu("2", ""),
+			server(func(s *synapsev1alpha1.ProxyServerSpec) { s.WorkStealing = bl(false) })},
+			want: map[string]string{"threads": "2", "work_stealing": "false"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(tc.muts...)})
+			for _, k := range keys {
+				got, has := at(tree, "proxy.server."+k)
+				want, wantHas := tc.want[k]
+				if has != wantHas {
+					t.Fatalf("proxy.server.%s present = %v (%v), want %v", k, has, got, wantHas)
+				}
+				if has && fmt.Sprint(got) != want {
+					t.Errorf("proxy.server.%s = %v, want %s", k, got, want)
+				}
+			}
+			if tc.isInt != "" {
+				out := string(renderOK(t, ProxyConfigInput{Proxy: proxyForConfig(tc.muts...)}).YAML)
+				if strings.Contains(out, tc.isInt+": \"") {
+					t.Errorf("%s rendered as a string:\n%s", tc.isInt, out)
+				}
+			}
+		})
+	}
+
+	t.Run("the pingora alias stays refused", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(rawConfig(`{"pingora": {"server": {"threads": 2}}}`))})
+		if !errorAt(errs, field.ErrorTypeForbidden, "spec.config.pingora") {
+			t.Errorf("got %v", errs)
+		}
+	})
+	t.Run("a sibling key under proxy.server is still passed through", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(rawConfig(`{"proxy": {"server": {"other": 1}}}`))})
+		if got, ok := at(tree, "proxy.server.other"); !ok || fmt.Sprint(got) != "1" {
+			t.Errorf("proxy.server.other = %v, %v", got, ok)
+		}
+	})
 }

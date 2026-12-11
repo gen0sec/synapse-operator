@@ -1061,6 +1061,118 @@ spec:
                   the operator itself sets is refused, not overridden.
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              configCheck:
+                description: |-
+                  ConfigCheck sets whether Synapse checks a configuration before the
+                  agent pods are given it. Unset is IfPossible. A change that reaches
+                  running pods without a restart, such as HOME_NET or the rules, is not
+                  checked.
+                properties:
+                  policy:
+                    default: IfPossible
+                    description: |-
+                      Policy is IfPossible, Required or Off. The check runs `synapse
+                      --check-config` in a Job with spec.image, so that the verdict is the
+                      one the pods would reach.
+                    enum:
+                    - IfPossible
+                    - Required
+                    - "Off"
+                    type: string
+                type: object
+              eastWest:
+                description: |-
+                  EastWest configures what the agent learns about traffic between
+                  workloads.
+                properties:
+                  baseline:
+                    description: |-
+                      Baseline keeps the learned edge baseline in a file on the node, so it
+                      survives a pod roll. With it set, east_west.baseline in spec.config is
+                      refused.
+                    properties:
+                      cleanupTimeoutSeconds:
+                        description: |-
+                          CleanupTimeoutSeconds is how long a delete waits for the nodes to
+                          remove the file. A node that has not by then, a node that is not ready
+                          or gone, is skipped with a warning, and the delete goes on. Unset
+                          means 300.
+                        format: int64
+                        maximum: 3600
+                        minimum: 10
+                        type: integer
+                      enabled:
+                        description: |-
+                          Enabled turns the baseline on. The operator then keeps its file on the
+                          node.
+                        type: boolean
+                      hostPath:
+                        description: |-
+                          HostPath is the node directory that holds the baseline file. Unset
+                          means /var/lib/synapse-operator/agents/<namespace>/<name>. It is a
+                          guard against accidents, not a security boundary: the agent pod is
+                          privileged.
+                        maxLength: 200
+                        type: string
+                      learningSeconds:
+                        description: |-
+                          LearningSeconds is how long a node learns before it reports an edge as
+                          new. Unset leaves Synapse's default.
+                        format: int64
+                        minimum: 3600
+                        type: integer
+                      newEdgeTTLSeconds:
+                        description: |-
+                          NewEdgeTTLSeconds is how long an unseen edge stays new before it joins
+                          the baseline. Unset leaves Synapse's default.
+                        format: int64
+                        maximum: 604800
+                        minimum: 60
+                        type: integer
+                      removeOnDelete:
+                        description: |-
+                          RemoveOnDelete removes the baseline file when the agent is deleted,
+                          from the nodes that run one of its pods at that time. A node the agent
+                          ran on earlier, and an earlier hostPath, keep their file. Unset or
+                          false leaves the file, and the agent has no finalizer. The operator
+                          needs to be allowed to use Jobs: without that, the file stays and the
+                          delete goes through with a warning. The finalizer is released by the
+                          operator only, so set this to false before turning the operator off.
+                        type: boolean
+                    required:
+                    - enabled
+                    type: object
+                    x-kubernetes-validations:
+                    - message: hostPath is only for an enabled baseline
+                      rule: '!has(self.hostPath) || self.enabled'
+                    - message: hostPath must be an absolute path under /var/lib/,
+                        with a directory name and no empty, . or .. segment
+                      rule: '!has(self.hostPath) || (self.hostPath.matches(''^/var/lib/[^/]+(/[^/]+)*$'')
+                        && !self.hostPath.split(''/'').exists(s, s == ''.'' || s ==
+                        ''..''))'
+                  detections:
+                    description: |-
+                      Detections switches the lateral-movement rules that Synapse 0.8.10 runs
+                      by default. With enabled set, east_west.detections.enabled in
+                      spec.config is refused. Synapse applies a change without a restart.
+                    properties:
+                      enabled:
+                        description: |-
+                          Enabled turns the built-in lateral-movement rules on or off. Unset
+                          leaves Synapse's default, which is on, and the operator does not own
+                          the key.
+                        type: boolean
+                    type: object
+                type: object
+              excludeTags:
+                description: ExcludeTags drop the rules with a matching tag. Same
+                  syntax as tags.
+                items:
+                  pattern: ^[a-z0-9_-]{1,64}\*?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
               hostNetwork:
                 description: |-
                   HostNetwork runs the agent pods in the network namespace of their node.
@@ -1381,6 +1493,167 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              snippet:
+                description: |-
+                  Snippet runs Lua snippets from a ConfigMap in the flow phase. A snippet
+                  Synapse cannot load is logged, and Synapse runs without snippets. Set
+                  snippet.required in spec.config to make that a failed start instead.
+                properties:
+                  breakerThreshold:
+                    description: |-
+                      BreakerThreshold is the number of errors in a row after which a phase
+                      disables itself until the next successful reload.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  deadlineMs:
+                    description: |-
+                      DeadlineMs is the wall-clock budget of one call, in milliseconds, for
+                      each phase that sets no deadlineMs of its own.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  flowByAxon:
+                    description: FlowByAxon is the snippets that run on every flow
+                      event.
+                    properties:
+                      allowBlock:
+                        description: |-
+                          AllowBlock lets a snippet of this phase enforce a block verdict. Unset,
+                          a block is recorded as a log entry and never enforced.
+                        type: boolean
+                      configMapRef:
+                        description: |-
+                          ConfigMapRef names the ConfigMap, in the namespace of the resource,
+                          that holds the snippets.
+                        properties:
+                          name:
+                            description: Name is the name of the object.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      deadlineMs:
+                        description: |-
+                          DeadlineMs is the wall-clock budget of one call, in milliseconds. Unset,
+                          the phase takes spec.snippet.deadlineMs, else its own default.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      filters:
+                        additionalProperties:
+                          description: |-
+                            FilterExpression is a wirefilter expression. Synapse rejects an empty one
+                            when it loads the snippets, and then runs without them.
+                          maxLength: 4096
+                          minLength: 1
+                          type: string
+                        description: |-
+                          Filters names wirefilter expressions that a flow snippet asks for with
+                          axon.filter(name). The flow phase only: Synapse refuses them under
+                          accessByAxon.
+                        maxProperties: 64
+                        type: object
+                      instructionLimit:
+                        description: |-
+                          InstructionLimit caps the VM instructions one call may run. Unset, no
+                          instruction hook is installed and the deadline alone bounds a call.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      keys:
+                        description: |-
+                          Keys lists the keys to load, in run order. A key the ConfigMap lacks is
+                          an error. Synapse loads at most 16 files per phase, and the operator
+                          takes at most 256 KiB of each.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                    required:
+                    - configMapRef
+                    - keys
+                    type: object
+                  hotReload:
+                    description: |-
+                      HotReload watches the snippet files and reloads them on save. For
+                      development: the operator mounts a copy of the files, so it has nothing
+                      to watch.
+                    type: boolean
+                  memoryLimitMB:
+                    description: |-
+                      MemoryLimitMB caps the Lua heap of one VM, in MiB. Each worker thread
+                      has one VM per phase.
+                    format: int64
+                    maximum: 4096
+                    minimum: 1
+                    type: integer
+                  reloadDebounceMs:
+                    description: ReloadDebounceMs is the debounce of the hot-reload
+                      watcher.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  required:
+                    description: |-
+                      Required fails the start of Synapse when the snippets cannot load,
+                      instead of running with them off. With it, a bad file stalls the roll
+                      on the first node that gets it.
+                    type: boolean
+                  sharedDicts:
+                    description: |-
+                      SharedDicts declares the dictionaries the snippets share. A snippet
+                      that names one that is not declared reads nil.
+                    items:
+                      description: SharedDict declares a dictionary that every snippet
+                        of every phase shares.
+                      properties:
+                        entries:
+                          description: |-
+                            Entries is the capacity of the dictionary, counted in entries and not
+                            in bytes.
+                          format: int64
+                          maximum: 10000000
+                          minimum: 1
+                          type: integer
+                        name:
+                          description: |-
+                            Name is how a snippet reaches the dictionary, as axon.shared.<name>.
+                            Synapse reserves the prefix axon_.
+                          minLength: 1
+                          pattern: ^[A-Za-z0-9_-]+$
+                          type: string
+                      required:
+                      - entries
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: name must not start with axon_, which Synapse reserves
+                        rule: '!self.name.startsWith(''axon_'')'
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                required:
+                - flowByAxon
+                type: object
+              tags:
+                description: |-
+                  Tags limit the rules Synapse loads to those with a matching tag. Each
+                  entry is an exact tag or a prefix ending in * (web-*). Empty means no
+                  include filter. Tags are lowercase letters, digits, _ and -, up to 64
+                  characters before the *. A change restarts the pods.
+                items:
+                  pattern: ^[a-z0-9_-]{1,64}\*?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
               tolerations:
                 default:
                 - operator: Exists
@@ -3644,6 +3917,35 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              configCheck:
+                description: |-
+                  ConfigCheck is the last finished configuration check. It is not set
+                  while the check is off.
+                properties:
+                  generation:
+                    description: |-
+                      Generation is the metadata.generation the verdict was reached at. A
+                      refusal stands for the generation it was reached at: a later spec
+                      change is checked again, because what the check reads outside the key
+                      (a mounted Secret or ConfigMap) may have changed with it.
+                    format: int64
+                    type: integer
+                  hash:
+                    description: |-
+                      Hash identifies what was checked: the image and the configuration. A
+                      result holds only for it.
+                    type: string
+                  result:
+                    description: Result is what the check concluded.
+                    enum:
+                    - Passed
+                    - Failed
+                    - NotRun
+                    type: string
+                required:
+                - hash
+                - result
+                type: object
               configHash:
                 description: |-
                   ConfigHash identifies the rendered configuration the pods are meant to

@@ -12,8 +12,10 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
@@ -37,6 +39,13 @@ const agentRoleManifest = "../config/agent-controller/rbac.yaml"
 // given. The returned function stops it and gives the manager's error.
 func runAgentController(t *testing.T, cfg *rest.Config, namespace ...string) (stop func() error) {
 	t.Helper()
+	return runAgentControllerWith(t, cfg, "", namespace...)
+}
+
+// runAgentControllerWith is runAgentController where the access to Jobs has
+// been looked at, and found missing what jobsMissing says.
+func runAgentControllerWith(t *testing.T, cfg *rest.Config, jobsMissing string, namespace ...string) (stop func() error) {
+	t.Helper()
 	options := ctrl.Options{
 		Scheme:                 proxyTestScheme(t),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
@@ -50,7 +59,7 @@ func runAgentController(t *testing.T, cfg *rest.Config, namespace ...string) (st
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SetupAgentControllers(mgr, ""); err != nil {
+	if err := SetupAgentControllers(mgr, "", jobsMissing, ""); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -79,6 +88,8 @@ type agentStory struct {
 	k8s      client.Client
 	ns       string
 	operator *asked
+	// noJobs is a story where the operator may not use Jobs.
+	noJobs bool
 }
 
 func newAgentStory(t *testing.T, admin client.Client, operator *asked) *agentStory {
@@ -143,6 +154,7 @@ func (s *agentStory) run() bool {
 		return ""
 	}
 	s.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: s.ns}})
+	playKubelet(s.t, s.k8s, s.ctx, s.ns)
 
 	// What HOME_NET is made of.
 	node := testNode(fmt.Sprintf("%s-node", s.ns), "192.0.2.211", "198.51.100.0/24")
@@ -299,7 +311,7 @@ func (s *agentStory) run() bool {
 			return false
 		}
 	}
-	return s.wait("the events are raised, and repeated", func() string {
+	if !s.wait("the events are raised, and repeated", func() string {
 		switch {
 		case s.events(ReasonConfigInvalid) == 0:
 			return "no event about the missing key"
@@ -307,6 +319,89 @@ func (s *agentStory) run() bool {
 			return "the event about the settled DaemonSet was not repeated"
 		case s.events(ReasonRollingOut) < 2:
 			return "the event about the rollout was not repeated"
+		}
+		return ""
+	}) {
+		return false
+	}
+
+	// An agent that asks for its baseline file to go holds a finalizer, and a
+	// delete waits for the node it ran on.
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := s.k8s.Get(s.ctx, key("edge"), agent); err != nil {
+			return err
+		}
+		agent.Spec.EastWest = &synapsev1alpha1.AgentEastWestSpec{Baseline: &synapsev1alpha1.EdgeBaselineSpec{Enabled: true, RemoveOnDelete: true}}
+		return s.k8s.Update(s.ctx, agent)
+	}); err != nil {
+		s.t.Fatal(err)
+	}
+	if s.noJobs {
+		return s.wait("an agent is not held when no Job could release it", func() string {
+			if s.events(ReasonBaselineCleanupUnavailable) == 0 {
+				return "no event that the cleanup is unavailable"
+			}
+			if reason := get("edge", agent); reason != "" {
+				return reason
+			}
+			if hasFinalizer(agent) {
+				return "the agent holds the finalizer"
+			}
+			return ""
+		})
+	}
+	if !s.wait("an agent that asks for the cleanup holds the finalizer", func() string {
+		if reason := get("edge", agent); reason != "" {
+			return reason
+		}
+		if !hasFinalizer(agent) {
+			return fmt.Sprintf("finalizers are %v", agent.Finalizers)
+		}
+		return ""
+	}) {
+		return false
+	}
+	s.create(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: "edge-pod", Labels: agentSelector(agent)},
+		Spec:       corev1.PodSpec{NodeName: "worker-1", Containers: []corev1.Container{{Name: "synapse", Image: "example.test/synapse:1.0.0"}}},
+	})
+	if err := s.k8s.Delete(s.ctx, agent); err != nil {
+		s.t.Fatal(err)
+	}
+	played := false
+	return s.wait("the delete stops the agent, waits for the node, then the agent goes", func() string {
+		var ds appsv1.DaemonSet
+		if err := s.k8s.Get(s.ctx, key("edge"), &ds); err == nil {
+			return "the agent's DaemonSet is still there"
+		} else if !apierrors.IsNotFound(err) {
+			return err.Error()
+		}
+		// No garbage collector here: the agent's pod goes when its DaemonSet has.
+		if err := s.k8s.Delete(s.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: "edge-pod"}}, client.GracePeriodSeconds(0)); client.IgnoreNotFound(err) != nil {
+			return err.Error()
+		}
+		var jobs batchv1.JobList
+		if err := s.k8s.List(s.ctx, &jobs, client.InNamespace(s.ns), client.MatchingLabels{proxyPartLabel: proxyPartCleanup}); err != nil {
+			return err.Error()
+		}
+		if len(jobs.Items) == 1 && !played {
+			job := &jobs.Items[0]
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name, jobControllerUIDLabel: string(job.UID)}},
+				Spec:       corev1.PodSpec{NodeName: "worker-1", Containers: []corev1.Container{{Name: "cleanup", Image: "example.test/busybox:1"}}},
+			}
+			s.create(pod)
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "cleanup", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}
+			if err := s.k8s.Status().Update(s.ctx, pod); err != nil {
+				s.t.Fatal(err)
+			}
+			played = true
+		}
+		if err := s.k8s.Get(s.ctx, key("edge"), &synapsev1alpha1.SynapseAgent{}); !apierrors.IsNotFound(err) {
+			return fmt.Sprintf("the agent is still there: %v", err)
+		}
+		if s.events(ReasonBaselineRemoved) == 0 {
+			return "no event about the removed baseline"
 		}
 		return ""
 	})
@@ -403,5 +498,55 @@ func TestAgentRole_GrantsNoWriteItDoesNotUse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A role that predates the configuration check has no rule for Jobs. An
+// operator that registered a watch on them would not start: its cache of
+// Jobs would never fill, and the manager would stop with every controller.
+// It looks first, applies configurations unchecked, and says why.
+func TestAgentRole_WithoutJobsConfigurationsAreAppliedUnchecked(t *testing.T) {
+	role, _ := loadRole(t, agentRoleManifest)
+	admin := rbacAdmin(t)
+	var older []grant
+	for _, g := range grantsOf(t, role) {
+		if g.group != "batch" || g.resource != "jobs" {
+			older = append(older, g)
+		}
+	}
+	name := fmt.Sprintf("agent-role-%d", rbacTestRuns.Add(1))
+	cfg, operator := operatorHolding(t, admin, roleOf(name, older), bindingOf(name),
+		grant{"batch", "jobs", readGrant}, grant{"batch", "jobs", "create"}, grant{"batch", "jobs", "delete"})
+	as, err := client.New(cfg, client.Options{Scheme: proxyTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing, err := CheckJobAccess(context.Background(), as, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing == "" {
+		t.Fatal("an operator with no rule for Jobs is found to have them")
+	}
+
+	story := newAgentStory(t, admin, operator)
+	story.noJobs = true
+	stop := runAgentControllerWith(t, cfg, missing, story.ns)
+	finished := story.run()
+	if err := stop(); err != nil {
+		t.Errorf("manager: %v", err)
+	}
+	if got := operator.refusals(); len(got) > 0 {
+		t.Errorf("the operator was refused:\n  %s", strings.Join(got, "\n  "))
+	}
+	if !finished {
+		t.Error("the story stopped early")
+	}
+	var jobs batchv1.JobList
+	if err := admin.List(context.Background(), &jobs, client.InNamespace(story.ns)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) > 0 {
+		t.Errorf("%d Jobs were made by an operator that may not make them", len(jobs.Items))
 	}
 }

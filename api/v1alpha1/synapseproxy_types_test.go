@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -16,9 +17,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"synapse-operator/api/v1alpha1"
@@ -78,6 +81,22 @@ func validProxy() *v1alpha1.SynapseProxy {
 	}
 }
 
+func pagesWith(block *v1alpha1.ResponsePage) *v1alpha1.ResponsePagesSpec {
+	return &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}, Block: block}
+}
+
+func setsWith(names ...string) *v1alpha1.ResponsePagesSpec {
+	sp := &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}}
+	for _, n := range names {
+		sp.Sets = append(sp.Sets, v1alpha1.ResponsePageSet{Name: n, Block: &v1alpha1.ResponsePage{HTML: "block.html"}})
+	}
+	return sp
+}
+
+func serverThreads(v intstr.IntOrString) *v1alpha1.ProxyServerSpec {
+	return &v1alpha1.ProxyServerSpec{Threads: &v}
+}
+
 func mustCreate(t *testing.T, p *v1alpha1.SynapseProxy) {
 	t.Helper()
 	if err := k8s.Create(context.Background(), p); err != nil {
@@ -118,6 +137,12 @@ func TestSynapseProxy_FullSpecIsAccepted(t *testing.T) {
 	p.Spec.TLS = &v1alpha1.TLSSpec{Grade: "high"}
 	p.Spec.TrustedProxies = []string{"10.0.0.0/8", "fd00::/8"}
 	p.Spec.Logging = &v1alpha1.LoggingSpec{Level: "debug"}
+	p.Spec.Tags = []string{"web-*"}
+	p.Spec.ExcludeTags = []string{"canary"}
+	threads, ws, pool, tasks := intstr.FromInt32(8), true, int32(256), int32(2)
+	p.Spec.Server = &v1alpha1.ProxyServerSpec{
+		Threads: &threads, WorkStealing: &ws, UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks,
+	}
 	p.Spec.Platform = &v1alpha1.PlatformSpec{
 		APIKeySecretRef: &v1alpha1.SecretKeyReference{Name: "synapse-credentials", Key: "API_KEY"},
 	}
@@ -144,6 +169,46 @@ func TestSynapseProxy_ListenerTCPMSSBoundsAreAccepted(t *testing.T) {
 	}
 }
 
+func TestSynapseProxy_ServerBoundsAreAccepted(t *testing.T) {
+	for _, threads := range []intstr.IntOrString{intstr.FromInt32(1), intstr.FromInt32(1024), intstr.FromString("auto")} {
+		p := validProxy()
+		pool, tasks := int32(65536), int32(64)
+		p.Spec.Server = &v1alpha1.ProxyServerSpec{Threads: &threads, UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks}
+		mustCreate(t, p)
+		if p.Spec.Server == nil {
+			t.Fatal("spec.server was dropped")
+		}
+		if got := p.Spec.Server.Threads; got == nil || *got != threads {
+			t.Errorf("threads = %v, want %v kept", got, threads)
+		}
+	}
+	p := validProxy()
+	pool, tasks := int32(1), int32(1)
+	p.Spec.Server = &v1alpha1.ProxyServerSpec{UpstreamKeepalivePoolSize: &pool, ListenerTasksPerFD: &tasks}
+	mustCreate(t, p)
+}
+
+func TestSynapseProxy_ResponsePageSetsAreAccepted(t *testing.T) {
+	p := validProxy()
+	p.Spec.ResponsePages = setsWith("strict", "a", strings.Repeat("b", 63))
+	mustCreate(t, p)
+	if got := len(p.Spec.ResponsePages.Sets); got != 3 {
+		t.Errorf("sets = %d, want 3 kept", got)
+	}
+
+	only := validProxy()
+	only.Spec.ResponsePages = setsWith("strict")
+	mustCreate(t, only)
+
+	var sixteen []string
+	for i := range 16 {
+		sixteen = append(sixteen, fmt.Sprintf("s%d", i))
+	}
+	many := validProxy()
+	many.Spec.ResponsePages = setsWith(sixteen...)
+	mustCreate(t, many)
+}
+
 func TestSynapseProxy_Rejects(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -153,6 +218,101 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"an empty image",
 			func(p *v1alpha1.SynapseProxy) { p.Spec.Image = "" },
 			"spec.image"},
+		{"an uppercase tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"Web"} },
+			"spec.tags"},
+		{"a tag with a space",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"a b"} },
+			"spec.tags"},
+		{"a bare star tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"*"} },
+			"spec.tags"},
+		{"a double star tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"web**"} },
+			"spec.tags"},
+		{"an empty response page",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{}) },
+			"set at least one of html"},
+		{"a response page set with no page",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = &v1alpha1.ResponsePagesSpec{ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"}}
+			},
+			"set at least one page"},
+		{"two response page sets with one name",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith("strict", "strict") },
+			"Duplicate value"},
+		{"a response page set name with an uppercase letter",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith("Strict") },
+			"spec.responsePages.sets[0].name"},
+		{"a response page set name with an underscore",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith("a_b") },
+			"spec.responsePages.sets[0].name"},
+		{"a 64-character response page set name",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ResponsePages = setsWith(strings.Repeat("a", 64)) },
+			"spec.responsePages.sets[0].name"},
+		{"17 response page sets",
+			func(p *v1alpha1.SynapseProxy) {
+				var names []string
+				for i := range 17 {
+					names = append(names, fmt.Sprintf("s%d", i))
+				}
+				p.Spec.ResponsePages = setsWith(names...)
+			},
+			"must have at most 16 items"},
+		{"a response page set with no page",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = &v1alpha1.ResponsePagesSpec{
+					ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"},
+					Sets:         []v1alpha1.ResponsePageSet{{Name: "strict"}},
+				}
+			},
+			"set at least one page"},
+		{"a response page set with an empty page",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = &v1alpha1.ResponsePagesSpec{
+					ConfigMapRef: v1alpha1.ObjectNameReference{Name: "pages"},
+					Sets:         []v1alpha1.ResponsePageSet{{Name: "strict", Block: &v1alpha1.ResponsePage{}}},
+				}
+			},
+			"set at least one of html"},
+		{"a csp with a newline",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{CSP: "default-src 'none'\r\nSet-Cookie: a=b"})
+			},
+			"spec.responsePages.block.csp"},
+		{"a csp of 4097 bytes",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{CSP: strings.Repeat("a", 4097)})
+			},
+			"spec.responsePages.block.csp"},
+		{"both csp and disableCSP",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{CSP: "default-src 'none'", DisableCSP: true})
+			},
+			"mutually exclusive"},
+		{"a 254-character template key",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.ResponsePages = pagesWith(&v1alpha1.ResponsePage{HTML: strings.Repeat("k", 254)})
+			},
+			"spec.responsePages.block.html"},
+		{"a 65-character tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{strings.Repeat("a", 65)} },
+			"spec.tags"},
+		{"a 65-character selector stem",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{strings.Repeat("a", 65) + "*"} },
+			"spec.tags"},
+		{"65 tags",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = manyTags(65) },
+			"spec.tags"},
+		{"a duplicate tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Tags = []string{"web", "web"} },
+			"Duplicate value"},
+		{"an invalid exclude tag",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ExcludeTags = []string{"Web"} },
+			"spec.excludeTags"},
+		{"65 exclude tags",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.ExcludeTags = manyTags(65) },
+			"spec.excludeTags"},
 		{"negative replicas",
 			func(p *v1alpha1.SynapseProxy) { n := int32(-1); p.Spec.Replicas = &n },
 			"spec.replicas in body should be greater than or equal to 0"},
@@ -206,6 +366,51 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"a tcpMSS above 32767",
 			func(p *v1alpha1.SynapseProxy) { n := int32(32768); p.Spec.Listeners[0].TCPMSS = &n },
 			"spec.listeners[0].tcpMSS"},
+		{"threads of 0",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromInt32(0)) },
+			"spec.server.threads"},
+		{"threads of 1025",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromInt32(1025)) },
+			"spec.server.threads"},
+		{"threads of a string that is not auto",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("x")) },
+			"spec.server.threads"},
+		{"threads of the string \"0\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("0")) },
+			"spec.server.threads"},
+		{"threads of the string \"8\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("8")) },
+			"spec.server.threads"},
+		{"threads of the string \"AUTO\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString("AUTO")) },
+			"spec.server.threads"},
+		{"threads of the string \" auto\"",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Server = serverThreads(intstr.FromString(" auto")) },
+			"spec.server.threads"},
+		{"an upstreamKeepalivePoolSize of 0",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(0)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{UpstreamKeepalivePoolSize: &n}
+			},
+			"spec.server.upstreamKeepalivePoolSize"},
+		{"an upstreamKeepalivePoolSize of 65537",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(65537)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{UpstreamKeepalivePoolSize: &n}
+			},
+			"spec.server.upstreamKeepalivePoolSize"},
+		{"listenerTasksPerFD of 0",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(0)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{ListenerTasksPerFD: &n}
+			},
+			"spec.server.listenerTasksPerFD"},
+		{"listenerTasksPerFD of 65",
+			func(p *v1alpha1.SynapseProxy) {
+				n := int32(65)
+				p.Spec.Server = &v1alpha1.ProxyServerSpec{ListenerTasksPerFD: &n}
+			},
+			"spec.server.listenerTasksPerFD"},
 		{"hostNetwork with a NodePort Service",
 			func(p *v1alpha1.SynapseProxy) {
 				p.Spec.HostNetwork = true
@@ -300,6 +505,13 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 // Every rule above is a rule about the spec. An object with no spec at all
 // would slip past all of them, and the typed client cannot show it: it always
 // writes one.
+func TestSynapseProxy_AcceptsTags(t *testing.T) {
+	p := validProxy()
+	p.Spec.Tags = append(manyTags(63), "web-*")
+	p.Spec.ExcludeTags = []string{"a", "x_y-9", "prefix-*", strings.Repeat("a", 64), strings.Repeat("b", 64) + "*"}
+	mustCreate(t, p)
+}
+
 func TestSynapseProxy_RejectsAnObjectWithoutASpec(t *testing.T) {
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": v1alpha1.GroupVersion.String(),
@@ -608,6 +820,159 @@ func TestSynapseProxy_HSTS(t *testing.T) {
 			if err == nil || !apierrors.IsInvalid(err) {
 				t.Errorf("got %v, want an Invalid error", err)
 			}
+		})
+	}
+}
+
+// routeDefaults keeps an explicit true apart from an unset field, and each
+// field apart from the other.
+func TestSynapseProxy_RouteDefaults(t *testing.T) {
+	cases := map[string]*v1alpha1.RouteDefaultsSpec{
+		"forwardedFor false":     {ForwardedFor: ptr.To(false)},
+		"circuitBreaker false":   {CircuitBreaker: ptr.To(false)},
+		"both false":             {ForwardedFor: ptr.To(false), CircuitBreaker: ptr.To(false)},
+		"explicit true is kept":  {ForwardedFor: ptr.To(true), CircuitBreaker: ptr.To(true)},
+		"an empty routeDefaults": {},
+		"one on and one off":     {ForwardedFor: ptr.To(true), CircuitBreaker: ptr.To(false)},
+	}
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.RouteDefaults = want
+			if err := k8s.Create(context.Background(), p); err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			defer func() { _ = k8s.Delete(context.Background(), p) }()
+			var got v1alpha1.SynapseProxy
+			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+				t.Fatal(err)
+			}
+			g := got.Spec.RouteDefaults
+			if g == nil {
+				t.Fatal("routeDefaults was not stored")
+			}
+			same := func(a, b *bool) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+			if !same(g.ForwardedFor, want.ForwardedFor) || !same(g.CircuitBreaker, want.CircuitBreaker) {
+				t.Errorf("stored %+v, want %+v", g, want)
+			}
+		})
+	}
+}
+
+func proxySnippetOf(configMap string, keys ...string) *v1alpha1.SnippetPhase {
+	return &v1alpha1.SnippetPhase{ConfigMapRef: v1alpha1.ObjectNameReference{Name: configMap}, Keys: keys}
+}
+
+func withFilters(p *v1alpha1.SnippetPhase) *v1alpha1.SnippetPhase {
+	p.Filters = map[string]v1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
+	return p
+}
+
+func withInstructionLimit(p *v1alpha1.SnippetPhase, n int64) *v1alpha1.SnippetPhase {
+	p.InstructionLimit = &n
+	return p
+}
+
+func TestSynapseProxy_AcceptsSnippetSettings(t *testing.T) {
+	p := validProxy()
+	access, flow := proxySnippetOf("snips", "a.lua"), proxySnippetOf("snips", "f.lua")
+	access.InstructionLimit, access.DeadlineMs, access.AllowBlock = ptr.To(int64(1)), ptr.To(int64(0)), ptr.To(false)
+	flow.Filters = map[string]v1alpha1.FilterExpression{"scanner": "ids.score ge 50"}
+	p.Spec.Snippet = &v1alpha1.ProxySnippet{AccessByAxon: access, FlowByAxon: flow}
+	p.Spec.Snippet.Required, p.Spec.Snippet.MemoryLimitMB = ptr.To(true), ptr.To(int64(32))
+	p.Spec.Snippet.SharedDicts = []v1alpha1.SharedDict{{Name: "seen", Entries: 10}}
+	want := p.Spec.Snippet.DeepCopy()
+	mustCreate(t, p)
+	var got v1alpha1.SynapseProxy
+	if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Spec.Snippet, want) {
+		t.Errorf("spec.snippet did not round-trip:\n got %+v\nwant %+v", got.Spec.Snippet, want)
+	}
+}
+
+func TestSynapseProxy_AcceptsSnippet(t *testing.T) {
+	for name, snippet := range map[string]*v1alpha1.ProxySnippet{
+		"both phases": {AccessByAxon: proxySnippetOf("snips", "a.lua"), FlowByAxon: proxySnippetOf("snips", "f.lua")},
+		"access only": {AccessByAxon: proxySnippetOf("snips", manyTags(16)...)},
+		"flow only":   {FlowByAxon: proxySnippetOf("snips", "f.lua")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.Snippet = snippet
+			want := snippet.DeepCopy()
+			mustCreate(t, p)
+			var got v1alpha1.SynapseProxy
+			if err := k8s.Get(context.Background(), client.ObjectKeyFromObject(p), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Spec.Snippet, want) {
+				t.Errorf("spec.snippet did not round-trip:\n got %+v\nwant %+v", got.Spec.Snippet, want)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_RejectsSnippet(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		snippet *v1alpha1.ProxySnippet
+		want    string
+	}{
+		{"a snippet with no phase", &v1alpha1.ProxySnippet{}, "set accessByAxon, flowByAxon or both"},
+		{"an access phase with no keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips", []string{}...)}, "should have at least 1 items"},
+		{"a flow phase with no ConfigMap name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("", "a.lua")}, "spec.snippet.flowByAxon.configMapRef.name"},
+		{"17 access keys", &v1alpha1.ProxySnippet{AccessByAxon: proxySnippetOf("snips", manyTags(17)...)}, "spec.snippet.accessByAxon.keys"},
+		{"a duplicate flow key", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "a.lua", "a.lua")}, "Duplicate value"},
+		{"filters under the access phase", &v1alpha1.ProxySnippet{AccessByAxon: withFilters(proxySnippetOf("snips", "a.lua"))}, "filters are not supported under accessByAxon"},
+		{"a zero access instruction limit", &v1alpha1.ProxySnippet{AccessByAxon: withInstructionLimit(proxySnippetOf("snips", "a.lua"), 0)}, "spec.snippet.accessByAxon.instructionLimit"},
+		{"a zero memory limit", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "f.lua"), SnippetSettings: v1alpha1.SnippetSettings{MemoryLimitMB: ptr.To(int64(0))}}, "spec.snippet.memoryLimitMB"},
+		{"a reserved shared dict name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "f.lua"), SnippetSettings: v1alpha1.SnippetSettings{SharedDicts: []v1alpha1.SharedDict{{Name: "axon_x", Entries: 1}}}}, "axon_"},
+		{"two shared dicts of one name", &v1alpha1.ProxySnippet{FlowByAxon: proxySnippetOf("snips", "f.lua"), SnippetSettings: v1alpha1.SnippetSettings{SharedDicts: []v1alpha1.SharedDict{{Name: "x", Entries: 1}, {Name: "x", Entries: 2}}}}, "Duplicate value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.Snippet = tc.snippet
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted, want it rejected")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error does not mention %q:\n%v", tc.want, err)
+			}
+			if strings.Contains(err.Error(), "evaluating rule") {
+				t.Errorf("rejected by a CEL evaluation error, not by the rule:\n%v", err)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_ResponsePages(t *testing.T) {
+	cases := map[string]*v1alpha1.ResponsePagesSpec{
+		"a template key":       pagesWith(&v1alpha1.ResponsePage{HTML: "block.html"}),
+		"a 253-character key":  pagesWith(&v1alpha1.ResponsePage{Text: strings.Repeat("k", 253)}),
+		"a csp alone":          pagesWith(&v1alpha1.ResponsePage{CSP: "default-src 'none'; script-src 'nonce-{nonce}'"}),
+		"a csp of 4096 bytes":  pagesWith(&v1alpha1.ResponsePage{CSP: strings.Repeat("a", 4096)}),
+		"disableCSP alone":     pagesWith(&v1alpha1.ResponsePage{DisableCSP: true}),
+		"a page with all keys": pagesWith(&v1alpha1.ResponsePage{HTML: "a", JSON: "b", Text: "c", CSP: "default-src 'none'"}),
+		"every page": {
+			ConfigMapRef:    v1alpha1.ObjectNameReference{Name: "pages"},
+			Block:           &v1alpha1.ResponsePage{HTML: "a"},
+			Deny:            &v1alpha1.ResponsePage{HTML: "a"},
+			Challenge:       &v1alpha1.ResponsePage{HTML: "a"},
+			ChallengeFailed: &v1alpha1.ResponsePage{HTML: "a"},
+			RateLimited:     &v1alpha1.ResponsePage{HTML: "a"},
+			Error:           &v1alpha1.ResponsePage{HTML: "a"},
+			RequestError:    &v1alpha1.ResponsePage{HTML: "a"},
+		},
+	}
+	for name, rp := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			p.Spec.ResponsePages = rp
+			mustCreate(t, p)
 		})
 	}
 }

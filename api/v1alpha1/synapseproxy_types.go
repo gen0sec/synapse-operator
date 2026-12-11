@@ -4,6 +4,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // SynapseProxy is a Synapse reverse proxy run by the operator. The operator
@@ -148,10 +149,31 @@ type SynapseProxySpec struct {
 	// +optional
 	ProxyProtocol *ProxyProtocolSpec `json:"proxyProtocol,omitempty"`
 
+	// Server tunes the embedded pingora server.
+	//
+	// +optional
+	Server *ProxyServerSpec `json:"server,omitempty"`
+
+	// Snippet runs Lua snippets from a ConfigMap in the access phase, the
+	// flow phase or both. A snippet Synapse cannot load is logged, and
+	// Synapse runs without snippets. Set snippet.required in spec.config to
+	// make that a failed start instead. A snippet is code that runs in a
+	// proxy that handles all its traffic and its secrets: only users who may
+	// change the proxy itself should be able to edit the ConfigMap.
+	//
+	// +optional
+	Snippet *ProxySnippet `json:"snippet,omitempty"`
+
 	// Logging configures the proxy's own logs.
 	//
 	// +optional
 	Logging *LoggingSpec `json:"logging,omitempty"`
+
+	// ConfigCheck sets whether Synapse checks a configuration before the
+	// running pods are given it. Unset is IfPossible.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckSpec `json:"configCheck,omitempty"`
 
 	// Platform connects the proxy to the Gen0Sec platform.
 	//
@@ -172,6 +194,21 @@ type SynapseProxySpec struct {
 	// +optional
 	HSTS *HSTSSpec `json:"hsts,omitempty"`
 
+	// RouteDefaults are the route switches of every route the proxy serves
+	// that does not say otherwise. The synapse.gen0sec.com/forwarded-for and
+	// circuit-breaker annotations of an Ingress or HTTPRoute replace them.
+	//
+	// +optional
+	RouteDefaults *RouteDefaultsSpec `json:"routeDefaults,omitempty"`
+
+	// ResponsePages replaces the pages Synapse sends for a block, a
+	// challenge, a rate limit and an error, for every host. The templates
+	// come from a ConfigMap; the operator checks them with the proxy's own
+	// image before the proxy serves them. It takes Synapse 0.8.10 or newer.
+	//
+	// +optional
+	ResponsePages *ResponsePagesSpec `json:"responsePages,omitempty"`
+
 	// HostOwnership decides who owns a host name among the namespaces whose
 	// Ingresses this proxy serves. With Namespace, a host goes to the
 	// namespace whose Ingress named it first, and another namespace's use of
@@ -183,12 +220,24 @@ type SynapseProxySpec struct {
 	// +kubebuilder:validation:Enum=Namespace;None
 	HostOwnership string `json:"hostOwnership,omitempty"`
 
+	// GatewayHSTSDelegation lets an HTTPRoute attached to a Gateway of this
+	// proxy set the HSTS of a host that the Gateway's namespace owns, from
+	// any namespace the Gateway admits. Off, the default, only the owner
+	// namespace's own objects set a host's HSTS. On, every namespace that may
+	// attach a route to the Gateway can set, or turn off, the HSTS of that
+	// Gateway's hosts, which is a risk across tenants.
+	//
+	// +optional
+	GatewayHSTSDelegation bool `json:"gatewayHSTSDelegation,omitempty"`
+
 	// Config holds Synapse settings the fields above do not model, in the
 	// shape of Synapse's own configuration file. A key that a field above or
 	// the operator itself sets is refused, not overridden.
 	//
 	// +optional
 	Config *runtime.RawExtension `json:"config,omitempty"`
+
+	TagSelectors `json:",inline"`
 }
 
 // ProxyServiceSpec describes the Service in front of the proxy.
@@ -275,6 +324,44 @@ type ProxyProtocolSpec struct {
 	TimeoutMs *int32 `json:"timeoutMs,omitempty"`
 }
 
+// ProxyServerSpec tunes the embedded pingora server (proxy.server in Synapse).
+// Synapse reads these at start, so a change rolls the pods. Every field is
+// optional, and an unset one leaves Synapse's default.
+type ProxyServerSpec struct {
+	// Threads is how many request threads the listening service runs: an
+	// integer from 1 to 1024, or "auto" for the CPUs available to the
+	// process, which follows the container's CPU limit. A value above the CPU
+	// count is allowed; Synapse warns. Unset: when the container requests CPU
+	// and sets no CPU limit, the operator renders the request rounded up
+	// (500m gives 1); otherwise nothing is rendered and Synapse uses "auto".
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? (self >= 1 && self <= 1024) : self == 'auto'",message="threads must be an integer from 1 to 1024, or \"auto\""
+	Threads *intstr.IntOrString `json:"threads,omitempty"`
+
+	// WorkStealing lets a service thread run the tasks of another. Unset
+	// leaves Synapse's default (true).
+	//
+	// +optional
+	WorkStealing *bool `json:"workStealing,omitempty"`
+
+	// UpstreamKeepalivePoolSize is how many idle upstream connections are
+	// kept for reuse. Unset leaves Synapse's default (128).
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65536
+	UpstreamKeepalivePoolSize *int32 `json:"upstreamKeepalivePoolSize,omitempty"`
+
+	// ListenerTasksPerFD is how many accept tasks run per listening socket.
+	// Unset leaves Synapse's default (1).
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	ListenerTasksPerFD *int32 `json:"listenerTasksPerFD,omitempty"`
+}
+
 // LoggingSpec configures the proxy's own logs.
 type LoggingSpec struct {
 	// Level is the minimum severity logged. Empty leaves Synapse's default.
@@ -322,6 +409,24 @@ type UpstreamTLSSpec struct {
 	CASecretRef *CASecretReference `json:"caSecretRef,omitempty"`
 }
 
+// RouteDefaultsSpec is the proxy-wide setting of the route switches. An unset
+// field leaves Synapse's own default, which is on.
+type RouteDefaultsSpec struct {
+	// ForwardedFor false makes the proxy leave the X-Forwarded-For a client
+	// sends as it is, instead of adding the client's address to it. The
+	// origin then sees what the client chose to send. Synapse's WAF and
+	// access log still read the header. It takes Synapse 0.8.10 or newer.
+	//
+	// +optional
+	ForwardedFor *bool `json:"forwardedFor,omitempty"`
+
+	// CircuitBreaker false turns the circuit breaker off. It takes Synapse
+	// 0.8.10 or newer.
+	//
+	// +optional
+	CircuitBreaker *bool `json:"circuitBreaker,omitempty"`
+}
+
 // HSTSSpec is the proxy-wide Strict-Transport-Security policy.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.preload) || !self.preload || (self.maxAgeSeconds >= 31536000 && has(self.includeSubdomains) && self.includeSubdomains)",message="preload needs maxAgeSeconds of at least 31536000 (one year) and includeSubdomains: true"
@@ -341,6 +446,158 @@ type HSTSSpec struct {
 	//
 	// +optional
 	Preload bool `json:"preload,omitempty"`
+}
+
+// ResponsePagesSpec names the ConfigMap that holds the page templates and
+// says which key serves which page.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.block) || has(self.deny) || has(self.challenge) || has(self.challengeFailed) || has(self.rateLimited) || has(self.error) || has(self.requestError) || (has(self.sets) && size(self.sets) > 0)",message="set at least one page"
+type ResponsePagesSpec struct {
+	// ConfigMapRef names the ConfigMap, in the namespace of the proxy, that
+	// holds the templates. A template is at most 256 KiB, and all of them
+	// together at most 256 KiB.
+	ConfigMapRef ObjectNameReference `json:"configMapRef"`
+
+	// Block is the page of a request the WAF blocks.
+	//
+	// +optional
+	Block *ResponsePage `json:"block,omitempty"`
+
+	// Deny is the page of a request an access rule denies.
+	//
+	// +optional
+	Deny *ResponsePage `json:"deny,omitempty"`
+
+	// Challenge is the CAPTCHA page. Its templates MUST call captcha_form()
+	// exactly once.
+	//
+	// +optional
+	Challenge *ResponsePage `json:"challenge,omitempty"`
+
+	// ChallengeFailed is the page of a failed CAPTCHA answer. Its templates
+	// MAY call captcha_form() once.
+	//
+	// +optional
+	ChallengeFailed *ResponsePage `json:"challengeFailed,omitempty"`
+
+	// RateLimited is the page of a request over a rate limit.
+	//
+	// +optional
+	RateLimited *ResponsePage `json:"rateLimited,omitempty"`
+
+	// Error is the page of an error the proxy raises, such as a back-end
+	// that does not answer.
+	//
+	// +optional
+	Error *ResponsePage `json:"error,omitempty"`
+
+	// RequestError is the page of a request the proxy refuses as malformed.
+	//
+	// +optional
+	RequestError *ResponsePage `json:"requestError,omitempty"`
+
+	// Sets are named page sets that a host can choose with the annotation
+	// synapse.gen0sec.com/response-pages. A set reads its templates from
+	// the same ConfigMap and overrides only the pages it defines. The other
+	// pages of the host stay the pages above.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	Sets []ResponsePageSet `json:"sets,omitempty"`
+}
+
+// ResponsePageSet is a named set of pages.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.block) || has(self.deny) || has(self.challenge) || has(self.challengeFailed) || has(self.rateLimited) || has(self.error) || has(self.requestError)",message="set at least one page"
+type ResponsePageSet struct {
+	// Name is the value of the annotation that chooses the set.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Block is the page of a request the WAF blocks.
+	//
+	// +optional
+	Block *ResponsePage `json:"block,omitempty"`
+
+	// Deny is the page of a request an access rule denies.
+	//
+	// +optional
+	Deny *ResponsePage `json:"deny,omitempty"`
+
+	// Challenge is the CAPTCHA page. Its templates MUST call captcha_form()
+	// exactly once.
+	//
+	// +optional
+	Challenge *ResponsePage `json:"challenge,omitempty"`
+
+	// ChallengeFailed is the page of a failed CAPTCHA answer. Its templates
+	// MAY call captcha_form() once.
+	//
+	// +optional
+	ChallengeFailed *ResponsePage `json:"challengeFailed,omitempty"`
+
+	// RateLimited is the page of a request over a rate limit.
+	//
+	// +optional
+	RateLimited *ResponsePage `json:"rateLimited,omitempty"`
+
+	// Error is the page of an error the proxy raises.
+	//
+	// +optional
+	Error *ResponsePage `json:"error,omitempty"`
+
+	// RequestError is the page of a request the proxy refuses as malformed.
+	//
+	// +optional
+	RequestError *ResponsePage `json:"requestError,omitempty"`
+}
+
+// ResponsePage is one page. A format with no key is served from Synapse's
+// built-in page.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.html) || has(self.json) || has(self.text) || has(self.csp) || (has(self.disableCSP) && self.disableCSP)",message="set at least one of html, json, text, csp and disableCSP"
+// +kubebuilder:validation:XValidation:rule="!has(self.csp) || !has(self.disableCSP) || !self.disableCSP",message="csp and disableCSP are mutually exclusive"
+type ResponsePage struct {
+	// HTML is the key of the HTML template.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	HTML string `json:"html,omitempty"`
+
+	// JSON is the key of the JSON template.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	JSON string `json:"json,omitempty"`
+
+	// Text is the key of the plain-text template.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Text string `json:"text,omitempty"`
+
+	// CSP is the Content-Security-Policy of the page, in place of Synapse's
+	// own. {nonce} stands for the page's nonce. It is printable ASCII, at
+	// most 4096 bytes.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	// +kubebuilder:validation:Pattern=`^[ -~]+$`
+	CSP string `json:"csp,omitempty"`
+
+	// DisableCSP sends no Content-Security-Policy on the page.
+	//
+	// +optional
+	DisableCSP bool `json:"disableCSP,omitempty"`
 }
 
 // CASecretReference names one key of a Secret in the same namespace that
@@ -378,6 +635,12 @@ type SynapseProxyStatus struct {
 	//
 	// +optional
 	ConfigHash string `json:"configHash,omitempty"`
+
+	// ConfigCheck is the last finished configuration check. It is not set
+	// while the check is off.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckStatus `json:"configCheck,omitempty"`
 
 	// Replicas is the number of proxy pods.
 	//

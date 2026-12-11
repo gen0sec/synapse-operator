@@ -10,6 +10,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -81,6 +82,7 @@ func main() {
 	var certsOut string
 	var certsOutSecret string
 	var gatewayAPI bool
+	var gatewayHSTSDelegation bool
 	var publishStatusAddress string
 	var reloadProcessName string
 	var reloadDebounce time.Duration
@@ -97,6 +99,7 @@ func main() {
 	var clusterID string
 	var proxyController bool
 	var agentController bool
+	var baselineCleanupImage string
 
 	opts := zap.Options{
 		Development: true,
@@ -135,6 +138,7 @@ func main() {
 	flag.StringVar(&certsOut, "certs-out", "", "Ingress-mode: directory to project referenced Ingress/Gateway TLS Secrets into as <stem>.crt/<stem>.key (synapse's certificates dir; operator-owned, inotify-hot-reloaded). Empty = multi-cert disabled (legacy static mount).")
 	flag.StringVar(&certsOutSecret, "certs-out-secret", "", "Ingress-mode central layout: project referenced Ingress/Gateway TLS Secrets into this Secret (format namespace/name) as <stem>.crt/<stem>.key data keys, instead of a local dir. The separate synapse-proxy pod mounts this Secret as its certificates dir, so certs are auto-wired from Ingress TLS (no hand-maintained projected-volume list). Takes precedence over --certs-out.")
 	flag.BoolVar(&gatewayAPI, "gateway-api", false, "Also reconcile Gateway API (GatewayClass/Gateway/HTTPRoute) into the same upstreams.yaml (ingress-mode; requires the Gateway API CRDs).")
+	flag.BoolVar(&gatewayHSTSDelegation, "gateway-hsts-delegation", false, "With --gateway-api: let an HTTPRoute set the HSTS of a host owned by the namespace of the Gateway it attached with, from any namespace whose HTTPRoute names the Gateway. This path does not read allowedRoutes, so nothing limits them. Off, only the owner namespace's own objects set a host's HSTS.")
 	flag.StringVar(&publishStatusAddress, "publish-status-address", "", "Comma-separated IPs/hostnames to publish on matched Ingresses' .status.loadBalancer.ingress (ingress-mode). Empty = do not publish.")
 	flag.StringVar(&reloadProcessName, "reload-process-name", "synapse", "argv0 basename of the co-located proxy process to SIGHUP on a changed render (ingress-mode).")
 	flag.DurationVar(&reloadDebounce, "reload-debounce", 500*time.Millisecond, "Coalesce SIGHUP reload bursts within this window (ingress-mode; 0 = signal immediately on every changed render).")
@@ -149,6 +153,7 @@ func main() {
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "", "Namespace for the shared-status Lease (ingress-mode; defaults to $POD_NAMESPACE, then \"default\").")
 	flag.BoolVar(&proxyController, "proxy-controller", false, "Run SynapseProxy resources (synapse.gen0sec.com/v1alpha1): for each one, render its configuration and create its Deployment, Service and ServiceAccount, and render the routes and certificates of the Ingresses whose IngressClass names it in spec.parameters. Needs the CRD and the role in config/proxy-controller. Composable with the config-hash controller and the resolvers; cannot be combined with --ingress-mode or --config-sync.")
 	flag.BoolVar(&agentController, "agent-controller", false, "Run SynapseAgent resources (synapse.gen0sec.com/v1alpha1): for each one, render its configuration and create its DaemonSet, Secret and ServiceAccount. Needs the CRD in config/crd and the role in config/agent-controller.")
+	flag.StringVar(&baselineCleanupImage, "baseline-cleanup-image", controllers.DefaultBaselineCleanupImage, "Image of the pods that remove the baseline file from a node when a SynapseAgent with spec.eastWest.baseline.removeOnDelete is deleted. The agent's imagePullSecrets pull it, so they must reach its registry; point this at a mirror when they do not. Only used with --agent-controller.")
 	flag.Parse()
 	clusterIDSet := false
 	flag.Visit(func(f *flag.Flag) { clusterIDSet = clusterIDSet || f.Name == "cluster-id" })
@@ -274,6 +279,7 @@ func main() {
 			CertsOutSecret:           outCertsSecret,
 			ClusterDomain:            clusterDomain,
 			GatewayAPI:               gatewayAPI,
+			GatewayHSTSDelegation:    gatewayHSTSDelegation,
 		}
 		if err := ir.RenderOnce(context.Background()); err != nil {
 			setupLog.Error(err, "render-once failed")
@@ -363,6 +369,35 @@ func main() {
 		}
 	}
 
+	// Both controllers run the configuration check as Jobs. A cache of Jobs
+	// the operator may not list stops the manager, so without the rule there
+	// is no cache and configurations go unchecked.
+	var jobsMissing string
+	if proxyController || agentController {
+		cl, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+		if err != nil {
+			setupLog.Error(err, "configuration check: client")
+			os.Exit(1)
+		}
+		jobsMissing, err = controllers.CheckJobAccess(context.Background(), cl, watchedNamespace)
+		if err != nil {
+			setupLog.Error(err, "configuration check: access")
+			os.Exit(1)
+		}
+		if jobsMissing == "" {
+			// The check Jobs are the only Jobs the operator cares about: a
+			// cache of every Job in the cluster would be a cost for nothing.
+			if mgrOptions.Cache.ByObject == nil {
+				mgrOptions.Cache.ByObject = map[client.Object]cache.ByObject{}
+			}
+			if _, set := mgrOptions.Cache.ByObject[&batchv1.Job{}]; !set {
+				mgrOptions.Cache.ByObject[&batchv1.Job{}] = cache.ByObject{
+					Label: labels.SelectorFromSet(labels.Set{"synapse.gen0sec.com/part": "check"}),
+				}
+			}
+		}
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mgrOptions)
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
@@ -407,6 +442,7 @@ func main() {
 			CertsOutSecret:           outCertsSecret,
 			ClusterDomain:            clusterDomain,
 			GatewayAPI:               gatewayAPI,
+			GatewayHSTSDelegation:    gatewayHSTSDelegation,
 			// SignalReload is the sidecar-mode reload mechanism. The
 			// reconciler also no-ops it internally in central mode (when
 			// UpstreamsOutConfigMap is set), but we still gate the
@@ -462,7 +498,7 @@ func main() {
 	}
 
 	if proxyController {
-		if err = controllers.SetupProxyControllers(context.Background(), mgr, clusterDomain, watchedNamespace); err != nil {
+		if err = controllers.SetupProxyControllers(context.Background(), mgr, clusterDomain, watchedNamespace, jobsMissing); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SynapseProxy")
 			os.Exit(1)
 		}
@@ -470,7 +506,7 @@ func main() {
 	}
 
 	if agentController {
-		if err = controllers.SetupAgentControllers(mgr, clusterID); err != nil {
+		if err = controllers.SetupAgentControllers(mgr, clusterID, jobsMissing, baselineCleanupImage); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SynapseAgent")
 			os.Exit(1)
 		}

@@ -57,6 +57,14 @@ type SynapseAgentSpec struct {
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
+	// ConfigCheck sets whether Synapse checks a configuration before the
+	// agent pods are given it. Unset is IfPossible. A change that reaches
+	// running pods without a restart, such as HOME_NET or the rules, is not
+	// checked.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckSpec `json:"configCheck,omitempty"`
+
 	// Resources are the compute resources of the agent container.
 	//
 	// +optional
@@ -159,12 +167,27 @@ type SynapseAgentSpec struct {
 	// +optional
 	IDS *AgentIDSSpec `json:"ids,omitempty"`
 
+	// EastWest configures what the agent learns about traffic between
+	// workloads.
+	//
+	// +optional
+	EastWest *AgentEastWestSpec `json:"eastWest,omitempty"`
+
+	// Snippet runs Lua snippets from a ConfigMap in the flow phase. A snippet
+	// Synapse cannot load is logged, and Synapse runs without snippets. Set
+	// snippet.required in spec.config to make that a failed start instead.
+	//
+	// +optional
+	Snippet *AgentSnippet `json:"snippet,omitempty"`
+
 	// Config holds Synapse settings the fields above do not model, in the
 	// shape of Synapse's own configuration file. A key that a field above or
 	// the operator itself sets is refused, not overridden.
 	//
 	// +optional
 	Config *runtime.RawExtension `json:"config,omitempty"`
+
+	TagSelectors `json:",inline"`
 }
 
 // AgentPlatformSpec connects the agent to the Gen0Sec platform.
@@ -282,6 +305,88 @@ type AgentCaptureSpec struct {
 	//
 	// +optional
 	ObservePodVeths *bool `json:"observePodVeths,omitempty"`
+}
+
+// AgentEastWestSpec configures the east-west settings of the agent.
+type AgentEastWestSpec struct {
+	// Baseline keeps the learned edge baseline in a file on the node, so it
+	// survives a pod roll. With it set, east_west.baseline in spec.config is
+	// refused.
+	//
+	// +optional
+	Baseline *EdgeBaselineSpec `json:"baseline,omitempty"`
+
+	// Detections switches the lateral-movement rules that Synapse 0.8.10 runs
+	// by default. With enabled set, east_west.detections.enabled in
+	// spec.config is refused. Synapse applies a change without a restart.
+	//
+	// +optional
+	Detections *AgentDetectionsSpec `json:"detections,omitempty"`
+}
+
+// AgentDetectionsSpec configures the lateral-movement rules.
+type AgentDetectionsSpec struct {
+	// Enabled turns the built-in lateral-movement rules on or off. Unset
+	// leaves Synapse's default, which is on, and the operator does not own
+	// the key.
+	//
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// EdgeBaselineSpec configures the learned edge baseline.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.hostPath) || self.enabled",message="hostPath is only for an enabled baseline"
+// +kubebuilder:validation:XValidation:rule="!has(self.hostPath) || (self.hostPath.matches('^/var/lib/[^/]+(/[^/]+)*$') && !self.hostPath.split('/').exists(s, s == '.' || s == '..'))",message="hostPath must be an absolute path under /var/lib/, with a directory name and no empty, . or .. segment"
+type EdgeBaselineSpec struct {
+	// Enabled turns the baseline on. The operator then keeps its file on the
+	// node.
+	Enabled bool `json:"enabled"`
+
+	// LearningSeconds is how long a node learns before it reports an edge as
+	// new. Unset leaves Synapse's default.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=3600
+	LearningSeconds *int64 `json:"learningSeconds,omitempty"`
+
+	// NewEdgeTTLSeconds is how long an unseen edge stays new before it joins
+	// the baseline. Unset leaves Synapse's default.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=604800
+	NewEdgeTTLSeconds *int64 `json:"newEdgeTTLSeconds,omitempty"`
+
+	// HostPath is the node directory that holds the baseline file. Unset
+	// means /var/lib/synapse-operator/agents/<namespace>/<name>. It is a
+	// guard against accidents, not a security boundary: the agent pod is
+	// privileged.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=200
+	HostPath string `json:"hostPath,omitempty"`
+
+	// RemoveOnDelete removes the baseline file when the agent is deleted,
+	// from the nodes that run one of its pods at that time. A node the agent
+	// ran on earlier, and an earlier hostPath, keep their file. Unset or
+	// false leaves the file, and the agent has no finalizer. The operator
+	// needs to be allowed to use Jobs: without that, the file stays and the
+	// delete goes through with a warning. The finalizer is released by the
+	// operator only, so set this to false before turning the operator off.
+	//
+	// +optional
+	RemoveOnDelete bool `json:"removeOnDelete,omitempty"`
+
+	// CleanupTimeoutSeconds is how long a delete waits for the nodes to
+	// remove the file. A node that has not by then, a node that is not ready
+	// or gone, is skipped with a warning, and the delete goes on. Unset
+	// means 300.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=3600
+	CleanupTimeoutSeconds *int64 `json:"cleanupTimeoutSeconds,omitempty"`
 }
 
 // AgentLoggingSpec configures the agent's own logs and its EVE log.
@@ -421,6 +526,12 @@ type SynapseAgentStatus struct {
 	//
 	// +optional
 	ConfigHash string `json:"configHash,omitempty"`
+
+	// ConfigCheck is the last finished configuration check. It is not set
+	// while the check is off.
+	//
+	// +optional
+	ConfigCheck *ConfigCheckStatus `json:"configCheck,omitempty"`
 
 	// DesiredNumberScheduled is the number of nodes that should run an agent
 	// pod.

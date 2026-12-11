@@ -9,12 +9,18 @@
 #   - ConfigMaps, in every namespace: read, because spec.ids.rules may take
 #     rule files from a ConfigMap of the user's choosing.
 #   - DaemonSets, in every namespace: create and patch. Whoever may do that
-#     can run a pod under any ServiceAccount of that namespace.
+#     can run a pod under any ServiceAccount of that namespace. Delete too,
+#     but only for the agent being deleted that asks for the cleanup.
 #
 # Every grant here is one the controller has been seen to use, and none is
 # missing: the tests in controllers/synapseagent_rbac_test.go run it as this
-# ServiceAccount, holding this role, and fail on either. Nothing is deleted:
-# what an agent owns goes with it through its owner references.
+# ServiceAccount, holding this role, and fail on either. The operator deletes
+# no agent. What an agent owns goes with it through its owner references,
+# except that an agent being deleted with the baseline cleanup asked for has
+# its DaemonSet deleted first. The check Jobs are deleted only to be
+# replaced, and the cleanup Jobs once the agent is released. An agent is
+# patched only to add or remove its baseline-cleanup finalizer and to record
+# the nodes the cleanup is for.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -28,6 +34,7 @@ rules:
       - get
       - list
       - watch
+      - patch
   - apiGroups:
       - synapse.gen0sec.com
     resources:
@@ -55,6 +62,9 @@ rules:
       - watch
       - create
       - patch
+      # Only for an agent that asks for its baseline file to go: its pods stop
+      # before the cleanup runs, or they write the file again.
+      - delete
   # Read: the Secret an API key is in. Written: each agent's configuration.
   # The ServiceAccount is applied like the DaemonSet.
   - apiGroups:
@@ -68,6 +78,39 @@ rules:
       - watch
       - create
       - patch
+  # The configuration check: one Job per image and restart-requiring
+  # configuration, run before it reaches the Secret and the DaemonSet. Its
+  # candidate Secret is owned by the Job, so the Job's time to live removes
+  # it and nothing here deletes a Secret.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+      # Keeps a pull failure on the Job, whose pod is gone once it times out.
+      - patch
+  # The candidate Secret is owned by its Job. A cluster that enforces
+  # owner-reference permissions asks for this before it allows that.
+  - apiGroups:
+      - batch
+    resources:
+      - jobs/finalizers
+    verbs:
+      - update
+  # The pods of a check Job: whether it ran, and what it said.
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
   # The rule files of spec.ids.rules. Secrets are read above.
   - apiGroups:
       - ""

@@ -101,6 +101,10 @@ type IngressReconciler struct {
 	// first: another namespace's rule, server-alias or TLS host for it is
 	// left out and reported. Off, the first source in render order wins.
 	HostOwnership bool
+	// GatewayHSTSDelegation lets an HTTPRoute set the HSTS of a host that
+	// the namespace of the Gateway it attached with owns, though the route
+	// is in another namespace. Off, only the owner's own objects do.
+	GatewayHSTSDelegation bool
 	// ExtraClaims, when set, is called when HostOwnership is on, for the
 	// claims of what RenderExtra brings, so that they are resolved with
 	// the Ingresses'.
@@ -122,6 +126,13 @@ type IngressReconciler struct {
 	DefaultUpstreamTLS *DefaultUpstreamTLS
 	// DefaultHSTS is the proxy-wide hsts. nil ⇒ none.
 	DefaultHSTS *DefaultHSTS
+	// DefaultForwardedFor and DefaultCircuitBreaker are the proxy-wide route
+	// switches. nil ⇒ none.
+	DefaultForwardedFor, DefaultCircuitBreaker *bool
+
+	// ResponsePages is the proxy-wide set of response pages, nil for none.
+	// Its files go into the routes ConfigMap beside the routes file.
+	ResponsePages *responsePageSet
 	// Clock is where "now" comes from. nil ⇒ time.Now.
 	Clock func() time.Time
 
@@ -326,6 +337,11 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 	// the CAs of the routes count after it.
 	r.resolveDefaultUpstreamTLS(ctx, m)
 	r.resolveDefaultHSTS(m)
+	m.defaultForwardedFor, m.defaultCircuitBreaker = r.DefaultForwardedFor, r.DefaultCircuitBreaker
+	if r.usesConfigMapOutput() {
+		m.pages = r.ResponsePages
+		m.pageBytes = r.ResponsePages.size()
+	}
 
 	// Deterministic source order: Ingresses sorted by ns/name and
 	// processed BEFORE HTTPRoutes (first-writer-wins in addRoute), so
@@ -408,6 +424,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		a.serverAliases = slices.DeleteFunc(a.serverAliases, func(alias string) bool { return !allowed(alias) })
 		r.reportRedirectCode(ctx, ing, a)
 		r.reportUpstreamTLS(ctx, ing, a)
+		r.reportRouteSwitches(ctx, ing, a)
 		r.reportHSTS(ing, a)
 		r.resolveUpstreamCA(ctx, m, ing, &a)
 		// spec.tls → project each Secret. Empty Hosts ⇒ the cert
@@ -504,7 +521,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 					}
 					path = written
 					if m.addRegexRoute(host, path, servers, a, nil, nil) {
-						r.routeProgrammed(m, ing, host, a)
+						r.routeProgrammed(m, ing, host, a, "")
 					} else {
 						logger.Info("regex route conflict ignored (first-writer-wins)",
 							"host", host, "regex", path, "ingress", ing.Namespace+"/"+ing.Name)
@@ -517,7 +534,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 							continue
 						}
 						if m.addRegexRoute(alias, path, servers, a, nil, nil) {
-							r.routeProgrammed(m, ing, alias, a)
+							r.routeProgrammed(m, ing, alias, a, "")
 						} else {
 							logger.Info("regex route conflict ignored on server-alias (first-writer-wins)",
 								"host", alias, "regex", path, "ingress", ing.Namespace+"/"+ing.Name, "primary_host", host)
@@ -545,7 +562,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 					continue
 				}
 				if m.addRoute(host, path, servers, a, nil, nil) {
-					r.routeProgrammed(m, ing, host, a)
+					r.routeProgrammed(m, ing, host, a, "")
 				} else {
 					logger.Info("route conflict ignored (first-writer-wins)",
 						"host", host, "path", path, "ingress", ing.Namespace+"/"+ing.Name)
@@ -561,7 +578,7 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 						continue
 					}
 					if m.addRoute(alias, path, servers, a, nil, nil) {
-						r.routeProgrammed(m, ing, alias, a)
+						r.routeProgrammed(m, ing, alias, a, "")
 					} else {
 						logger.Info("route conflict ignored on server-alias (first-writer-wins)",
 							"host", alias, "path", path, "ingress", ing.Namespace+"/"+ing.Name, "primary_host", host)
@@ -637,21 +654,34 @@ func (r *IngressReconciler) renderPass(ctx context.Context, certsFailed *int, cl
 		return false, matched, hosts, fmt.Errorf("read CA: %w", m.caErr)
 	}
 	yaml := renderUpstreamsV2(m)
-	if r.usesConfigMapOutput() && len(yaml)+m.caBytes > maxRoutesConfigMapBytes {
+	pageBytes := m.pageBytes
+	if r.usesConfigMapOutput() && pageBytes > 0 && len(yaml)+m.caBytes+pageBytes > maxRoutesConfigMapBytes {
+		// The pages go before any CA: a page change must not change which
+		// upstreams are verified.
+		m.pages, m.pageBytes = nil, 0
+		yaml = renderUpstreamsV2(m)
+		r.emit(r.EventsOn, corev1.EventTypeWarning, "ResponsePagesTooLarge",
+			"the response pages (%d bytes) do not fit the routes ConfigMap, which holds %d bytes; Synapse serves its built-in pages", pageBytes, maxRoutesConfigMapBytes)
+	}
+	if r.usesConfigMapOutput() && len(yaml)+m.caBytes+m.pageBytes > maxRoutesConfigMapBytes {
 		var dropped bool
 		r.eventsInto(ps.drops, func() { dropped = r.dropLastCA(m, blocked) })
 		if dropped {
 			return false, 0, 0, errCADropped
 		}
 		mRenderErrTotal.Inc()
-		return false, matched, hosts, fmt.Errorf("RoutesTooLarge: the routes file is %d bytes, over the %d the routes ConfigMap may hold", len(yaml), maxRoutesConfigMapBytes)
+		msg := fmt.Sprintf("RoutesTooLarge: the routes file is %d bytes, over the %d the routes ConfigMap may hold", len(yaml), maxRoutesConfigMapBytes)
+		if pageBytes > 0 {
+			msg += fmt.Sprintf(" (%d bytes of response pages are not served)", pageBytes)
+		}
+		return false, matched, hosts, errors.New(msg)
 	}
 	var (
 		changed bool
 		err     error
 	)
 	if r.usesConfigMapOutput() {
-		changed, err = r.writeConfigMapIfChanged(ctx, yaml, m.caFiles)
+		changed, err = r.writeConfigMapIfChanged(ctx, yaml, m.caFiles, m.pages.fileData())
 		if err != nil {
 			mRenderErrTotal.Inc()
 			return false, matched, hosts, fmt.Errorf("write configmap %s/%s: %w",
@@ -841,6 +871,38 @@ func (r *IngressReconciler) reportUpstreamTLS(ctx context.Context, obj client.Ob
 			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
 		r.emit(obj, corev1.EventTypeWarning, "InvalidUpstreamTLS",
 			"annotation %s cannot be used; the route keeps the default", refused)
+	}
+}
+
+// reportRouteSwitches says which route-switch annotations of obj were refused.
+// The route keeps Synapse's default for each.
+func (r *IngressReconciler) reportRouteSwitches(ctx context.Context, obj client.Object, a annSettings) {
+	for _, refused := range a.routeSwitchRefused {
+		ctrl.LoggerFrom(ctx).Info("route switch annotation ignored",
+			"annotation", refused, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, "InvalidRouteSetting",
+			"annotation %s is not true or false; the route keeps the default", refused)
+	}
+}
+
+// reportUnsupportedAnnotations says which annotations of an HTTPRoute were
+// refused, each with what to use instead. The route is served without them.
+func (r *IngressReconciler) reportUnsupportedAnnotations(ctx context.Context, obj client.Object, refused []string) {
+	for _, why := range refused {
+		ctrl.LoggerFrom(ctx).Info("annotation not supported on an HTTPRoute",
+			"annotation", why, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, "AnnotationNotSupported",
+			"annotation %s; it is ignored", why)
+	}
+}
+
+// reportGatewayEvents raises the warnings the translation found for the
+// annotations of an HTTPRoute.
+func (r *IngressReconciler) reportGatewayEvents(ctx context.Context, obj client.Object, events []gwEvent) {
+	for _, e := range events {
+		ctrl.LoggerFrom(ctx).Info("annotation of an HTTPRoute not carried out",
+			"reason", e.reason, "detail", e.message, "object", obj.GetNamespace()+"/"+obj.GetName())
+		r.emit(obj, corev1.EventTypeWarning, e.reason, "%s", e.message)
 	}
 }
 
@@ -1034,7 +1096,7 @@ func writeIfChanged(path, content string) (bool, error) {
 // already matches the rendered content. The ConfigMap is created if
 // missing and labelled so callers (and humans) can identify the
 // operator-managed output at a glance.
-func (r *IngressReconciler) writeConfigMapIfChanged(ctx context.Context, content string, caFiles map[string]string) (bool, error) {
+func (r *IngressReconciler) writeConfigMapIfChanged(ctx context.Context, content string, caFiles, pageFiles map[string]string) (bool, error) {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.UpstreamsOutConfigMap.Name,
@@ -1060,8 +1122,17 @@ func (r *IngressReconciler) writeConfigMapIfChanged(ctx context.Context, content
 		for k, v := range caFiles {
 			want[k] = v
 		}
+		for k, v := range pageFiles {
+			want[k] = v
+		}
+		// A page file goes when the pages do, but only from a ConfigMap
+		// the proxy controls: the older modes write into one that is
+		// shared, and a key of that is not theirs.
+		pruned := func(k string) bool {
+			return caFileRE.MatchString(k) || (r.OwnerRef != nil && strings.HasPrefix(k, pageKeyPrefix))
+		}
 		for k, v := range cm.Data {
-			if _, ok := want[k]; !ok && !caFileRE.MatchString(k) {
+			if _, ok := want[k]; !ok && !pruned(k) {
 				want[k] = v
 			}
 		}

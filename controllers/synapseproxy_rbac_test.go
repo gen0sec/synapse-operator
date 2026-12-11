@@ -17,6 +17,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -385,6 +386,13 @@ func operatorHolding(t *testing.T, admin client.Client, role *rbacv1.ClusterRole
 // error.
 func runProxyControllers(t *testing.T, cfg *rest.Config, namespace ...string) (stop func() error) {
 	t.Helper()
+	return runProxyControllersWith(t, cfg, "", namespace...)
+}
+
+// runProxyControllersWith is runProxyControllers where the access to Jobs has
+// been looked at, and found missing what jobsMissing says.
+func runProxyControllersWith(t *testing.T, cfg *rest.Config, jobsMissing string, namespace ...string) (stop func() error) {
+	t.Helper()
 	options := ctrl.Options{
 		Scheme:                 proxyTestScheme(t),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
@@ -402,7 +410,7 @@ func runProxyControllers(t *testing.T, cfg *rest.Config, namespace ...string) (s
 	}
 	// As the operator registers them, so that the role is tested against
 	// what the operator runs.
-	if err := SetupProxyControllers(context.Background(), mgr, "cluster.local", limitedTo); err != nil {
+	if err := SetupProxyControllers(context.Background(), mgr, "cluster.local", limitedTo, jobsMissing); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -571,6 +579,8 @@ func (s *proxyStory) run() bool {
 		}
 	})
 
+	s.playKubelet()
+
 	first := ""
 	if !s.wait("the proxy's objects are written, and both controllers have said so", func() string {
 		var reason string
@@ -707,6 +717,65 @@ func (s *proxyStory) run() bool {
 		return ""
 	})
 }
+
+// playKubelet runs the pod of every configuration check to the end, with
+// exit 0: a test API server has no node, and no Job controller either. The
+// pod first cannot pull its image, until the operator has said so on its Job.
+func playKubelet(t *testing.T, k8s client.Client, parent context.Context, ns string) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	// What changes on a Job wakes the controller that owns it.
+	touch := func(job *batchv1.Job, value string) {
+		base := job.DeepCopy()
+		if job.Annotations == nil {
+			job.Annotations = map[string]string{}
+		}
+		job.Annotations["test/kubelet"] = value
+		_ = k8s.Patch(ctx, job, client.MergeFrom(base))
+	}
+	state := func(pod *corev1.Pod, st corev1.ContainerState) error {
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "synapse", State: st}}
+		return k8s.Status().Update(ctx, pod)
+	}
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+			var jobs batchv1.JobList
+			if err := k8s.List(ctx, &jobs, client.InNamespace(ns), client.MatchingLabels{proxyPartLabel: proxyPartCheck}); err != nil {
+				continue
+			}
+			for i := range jobs.Items {
+				job := &jobs.Items[i]
+				pod := &corev1.Pod{}
+				switch err := k8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: job.Name + "-pod"}, pod); {
+				case apierrors.IsNotFound(err):
+					pod = &corev1.Pod{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace: ns, Name: job.Name + "-pod", Labels: map[string]string{jobNameLabel: job.Name},
+							OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
+						},
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "synapse", Image: "example.test/synapse:1.0.0"}}},
+					}
+					if k8s.Create(ctx, pod) == nil &&
+						state(pod, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}) == nil {
+						touch(job, "pulling")
+					}
+				case err == nil && job.Annotations[checkPullAnnotation] != "" && job.Annotations["test/kubelet"] == "pulling":
+					if state(pod, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}) == nil {
+						touch(job, "ran")
+					}
+				}
+			}
+		}
+	}()
+}
+
+func (s *proxyStory) playKubelet() { playKubelet(s.t, s.k8s, s.ctx, s.ns) }
 
 func newProxyStory(t *testing.T, admin client.Client, operator *asked) *proxyStory {
 	return &proxyStory{
@@ -917,5 +986,54 @@ func TestProxyRole_GrantsNoWriteItDoesNotUse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A role that predates the configuration check has no rule for Jobs. An
+// operator that registered a watch on them would not start: its cache of
+// Jobs would never fill, and the manager would stop with every controller.
+// It looks first, applies configurations unchecked, and says why.
+func TestProxyRole_WithoutJobsConfigurationsAreAppliedUnchecked(t *testing.T) {
+	role, _ := loadProxyRole(t)
+	admin := rbacAdmin(t)
+	var older []grant
+	for _, g := range grantsOf(t, role) {
+		if g.group != "batch" || g.resource != "jobs" {
+			older = append(older, g)
+		}
+	}
+	name := fmt.Sprintf("proxy-role-%d", rbacTestRuns.Add(1))
+	cfg, operator := operatorHolding(t, admin, roleOf(name, older), bindingOf(name),
+		grant{"batch", "jobs", readGrant}, grant{"batch", "jobs", "create"}, grant{"batch", "jobs", "delete"})
+	as, err := client.New(cfg, client.Options{Scheme: proxyTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing, err := CheckJobAccess(context.Background(), as, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing == "" {
+		t.Fatal("an operator with no rule for Jobs is found to have them")
+	}
+
+	story := newProxyStory(t, admin, operator)
+	stop := runProxyControllersWith(t, cfg, missing, story.ns)
+	finished := story.run()
+	if err := stop(); err != nil {
+		t.Errorf("manager: %v", err)
+	}
+	if got := operator.refusals(); len(got) > 0 {
+		t.Errorf("the operator was refused:\n  %s", strings.Join(got, "\n  "))
+	}
+	if !finished {
+		t.Error("the story stopped early")
+	}
+	var jobs batchv1.JobList
+	if err := admin.List(context.Background(), &jobs, client.InNamespace(story.ns)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) > 0 {
+		t.Errorf("%d Jobs were made by an operator that may not make them", len(jobs.Items))
 	}
 }

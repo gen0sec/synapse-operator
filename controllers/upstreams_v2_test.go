@@ -65,6 +65,8 @@ type v2Route struct {
 		Type string `json:"type"`
 	} `json:"health_check"`
 	DisableAccessLog *bool   `json:"disable_access_log"`
+	ForwardedFor     *bool   `json:"forwarded_for"`
+	CircuitBreaker   *bool   `json:"circuit_breaker"`
 	MaxBodySize      *uint64 `json:"max_body_size"`
 	Redirect         *struct {
 		Status   int    `json:"status"`
@@ -822,5 +824,47 @@ func TestRenderUpstreamsV2_AHostWithoutRoutesSaysPathsEmpty(t *testing.T) {
 	h, ok := parseV2(t, out).Hosts["held.example.com"]
 	if !ok || h.Paths == nil || len(h.Paths) != 0 {
 		t.Errorf("held.example.com = %+v (present %v), want paths to be an empty map:\n%s", h, ok, out)
+	}
+}
+
+func pagesModel() *renderModel {
+	m := newRenderModel()
+	m.pages = &responsePageSet{
+		Pages: []responsePageDef{
+			{Name: "block", HTML: "page.global.block.html", JSON: "page.global.block.json", Text: "page.global.block.txt", CSP: "default-src 'none'; script-src 'nonce-{nonce}'"},
+			{Name: "challenge", HTML: "page.global.challenge.html", DisableCSP: true},
+			{Name: "error", CSP: "default-src 'none'"},
+		},
+		Files: map[string][]byte{
+			"page.global.block.html":     []byte("b"),
+			"page.global.block.json":     []byte("b"),
+			"page.global.block.txt":      []byte("b"),
+			"page.global.challenge.html": []byte("c"),
+		},
+	}
+	m.pageBytes = 4
+	return m
+}
+
+func TestRenderUpstreamsV2_ResponsePages(t *testing.T) {
+	got := "# pages\n" + renderUpstreamsV2(pagesModel()) + "# no pages\n" + renderUpstreamsV2(newRenderModel())
+	path := filepath.Join("testdata", "render", "response-pages.yaml")
+	if *updateGolden {
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%v (run with -update-golden to create it)", err)
+	}
+	if got != string(want) {
+		t.Errorf("output differs from %s (run with -update-golden if the change is intended)\n--- got ---\n%s--- want ---\n%s", path, got, want)
+	}
+	if strings.Contains(renderUpstreamsV2(newRenderModel()), "response_pages") {
+		t.Error("a model with no pages writes a response_pages block")
+	}
+	if !strings.Contains(renderUpstreamsV2(pagesModel()), "dir: \"/etc/synapse/upstreams\"") {
+		t.Error("the pages are read from the dir the routes ConfigMap is mounted at")
 	}
 }

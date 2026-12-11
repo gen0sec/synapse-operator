@@ -54,6 +54,9 @@ type AgentConfigInput struct {
 	// RuleFiles are the names of the rule files the controller copied into
 	// the config Secret, in the order they load.
 	RuleFiles []string
+	// SnippetFiles are the names of the snippet files of spec.snippet, in
+	// run order. They are required when spec.snippet is set.
+	SnippetFiles []string
 }
 
 // AgentConfigOutput is a rendered config.yaml. It can carry the platform API
@@ -91,6 +94,8 @@ var agentOwnedConfigKeys = []ownedConfigKey{
 	{"ids.enabled", "use spec.ids.enabled"},
 	{"ids.enforce_block", "use spec.ids.enforceBlock"},
 	{"ids.address_vars.HOME_NET", "use spec.ids.homeNet"},
+	{"tags", "use spec.tags"},
+	{"exclude_tags", "use spec.excludeTags"},
 }
 
 // agentPlatformAPIURL is the base url of the identity and policy-edges feeds.
@@ -106,6 +111,35 @@ func agentIdentityEnabled(spec *synapsev1alpha1.SynapseAgentSpec) bool {
 
 // agentEveDir is where a file EVE log lives in the pod.
 const agentEveDir = "/var/log/synapse-eve"
+
+// agentBaselineDir is where the edge baseline volume is mounted in the pod.
+const agentBaselineDir = "/var/lib/synapse-baseline"
+
+// agentBaselineVolume is the name of the edge baseline volume.
+const agentBaselineVolume = "edge-baseline"
+
+// agentBaseline is spec.eastWest.baseline, or nil when it is unset.
+func agentBaseline(spec *synapsev1alpha1.SynapseAgentSpec) *synapsev1alpha1.EdgeBaselineSpec {
+	if spec.EastWest == nil {
+		return nil
+	}
+	return spec.EastWest.Baseline
+}
+
+// agentDetectionsEnabled is spec.eastWest.detections.enabled, or nil when it
+// is unset.
+func agentDetectionsEnabled(spec *synapsev1alpha1.SynapseAgentSpec) *bool {
+	if spec.EastWest == nil || spec.EastWest.Detections == nil {
+		return nil
+	}
+	return spec.EastWest.Detections.Enabled
+}
+
+// agentBaselineOn is true when spec.eastWest.baseline.enabled is true.
+func agentBaselineOn(spec *synapsev1alpha1.SynapseAgentSpec) bool {
+	b := agentBaseline(spec)
+	return b != nil && b.Enabled
+}
 
 // eveLogFile is the value of logging.eve_log.file: Synapse's own names for
 // the two streams, or the file in the pod.
@@ -146,6 +180,43 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 	if spec.Platform != nil && spec.Platform.PolicyEdges != nil && spec.Platform.PolicyEdges.Enabled != nil {
 		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
 			{"platform.policy_edges.enabled", "use spec.platform.policyEdges.enabled, or remove it from spec.platform"},
+		}, raw, specPath.Child("config"))...)
+	}
+
+	// Like policy_edges, owned only while the typed field is set: with
+	// spec.snippet unset a raw snippet block is passed through.
+	if spec.Snippet != nil {
+		const hint = "use spec.snippet.flowByAxon, or remove spec.snippet"
+		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+			{"snippet.enabled", hint},
+			{"snippet.flow_by_axon.file", hint},
+			{"snippet.flow_by_axon.files", hint},
+			{"snippet.flow_by_axon.block", hint},
+		}, raw, specPath.Child("config"))...)
+		errs = append(errs, checkOwnedConfigKeysIn(snippetSettingKeys(
+			snippetSettings(spec.Snippet.SnippetSettings, nil, &spec.Snippet.FlowByAxon), "use spec.snippet, or remove the key"),
+			raw, specPath.Child("config"))...)
+		if len(in.SnippetFiles) == 0 {
+			errs = append(errs, field.Invalid(specPath.Child("snippet", "flowByAxon"), "<keys>", "no snippet files were resolved"))
+		}
+	}
+
+	// Owned only while the struct is set: with spec.eastWest.baseline unset a
+	// raw east_west.baseline block is passed through.
+	if agentBaseline(spec) != nil {
+		const hint = "use spec.eastWest.baseline instead, or unset it"
+		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+			{"east_west.baseline.enabled", hint},
+			{"east_west.baseline.path", hint},
+			{"east_west.baseline.learning_secs", hint},
+			{"east_west.baseline.new_edge_ttl_secs", hint},
+		}, raw, specPath.Child("config"))...)
+	}
+
+	// Owned only while the field is set, like the baseline above.
+	if agentDetectionsEnabled(spec) != nil {
+		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+			{"east_west.detections.enabled", "use spec.eastWest.detections.enabled instead, or unset it"},
 		}, raw, specPath.Child("config"))...)
 	}
 
@@ -256,6 +327,38 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 	if p := spec.Platform; p != nil && p.PolicyEdges != nil && p.PolicyEdges.Enabled != nil {
 		setConfig(cfg, "platform.policy_edges.enabled", *p.PolicyEdges.Enabled)
 	}
+	if len(spec.Tags) > 0 {
+		setConfig(cfg, "tags", slices.Clone(spec.Tags))
+	}
+	if len(spec.ExcludeTags) > 0 {
+		setConfig(cfg, "exclude_tags", slices.Clone(spec.ExcludeTags))
+	}
+	if spec.Snippet != nil {
+		paths := make([]string, len(in.SnippetFiles))
+		for i, name := range in.SnippetFiles {
+			paths[i] = agentConfigDir + "/" + name
+		}
+		setConfig(cfg, "snippet.enabled", true)
+		setConfig(cfg, "snippet.flow_by_axon.files", paths)
+		setSnippetSettings(cfg, snippetSettings(spec.Snippet.SnippetSettings, nil, &spec.Snippet.FlowByAxon))
+	}
+	// With the struct set, enabled is always written: the agent's own
+	// default must not decide, and a raw block cannot turn it on.
+	if b := agentBaseline(spec); b != nil {
+		setConfig(cfg, "east_west.baseline.enabled", b.Enabled)
+		if b.Enabled {
+			setConfig(cfg, "east_west.baseline.path", agentBaselineDir+"/edge-baseline.bin")
+			if b.LearningSeconds != nil {
+				setConfig(cfg, "east_west.baseline.learning_secs", *b.LearningSeconds)
+			}
+			if b.NewEdgeTTLSeconds != nil {
+				setConfig(cfg, "east_west.baseline.new_edge_ttl_secs", *b.NewEdgeTTLSeconds)
+			}
+		}
+	}
+	if d := agentDetectionsEnabled(spec); d != nil {
+		setConfig(cfg, "east_west.detections.enabled", *d)
+	}
 	// Defaults come last, so they see the merged raw config and every typed
 	// field. Only a feed the typed fields turn on gets any.
 	if agentIdentityEnabled(spec) {
@@ -331,6 +434,7 @@ func agentRestartHash(cfg map[string]any) string {
 	if fw, ok := cp["firewall"].(map[string]any); ok {
 		stripHotReloadIdsFields(idsSubtree(fw, "ids"))
 	}
+	stripHotDetections(cp)
 	body, err := yaml.Marshal(cp)
 	if err != nil {
 		// The same tree marshalled for the output, so this does not happen;
@@ -339,6 +443,24 @@ func agentRestartHash(cfg map[string]any) string {
 	}
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
+}
+
+// stripHotDetections removes east_west.detections.enabled, which Synapse
+// applies on a config reload. The maps it leaves empty go too, so a config
+// without the key hashes as one that never had it.
+func stripHotDetections(cfg map[string]any) {
+	ew, _ := cfg["east_west"].(map[string]any)
+	det, _ := ew["detections"].(map[string]any)
+	if det == nil {
+		return
+	}
+	delete(det, "enabled")
+	if len(det) == 0 {
+		delete(ew, "detections")
+	}
+	if len(ew) == 0 {
+		delete(cfg, "east_west")
+	}
 }
 
 func copyConfigTree(v any) any {

@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -37,6 +38,9 @@ const (
 	agentRuleSecretIndex    = "spec.ids.rules.secretRef.name"
 )
 
+// agentSnippetConfigMapIndex is the same for the ConfigMap of spec.snippet.
+const agentSnippetConfigMapIndex = "spec.snippet.flowByAxon.configMapRef.name"
+
 // agentAPIKeySecretIndex indexes SynapseAgents by the Secret their API key
 // comes from, so a change to that Secret finds the agents that read it.
 const agentAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
@@ -45,14 +49,29 @@ const agentAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
 // resources. clusterID is the operator's cluster id, which an agent with
 // identity enabled takes unless its spec names one; it may be empty, and it
 // is refused when it holds a control character.
-func SetupAgentControllers(mgr ctrl.Manager, clusterID string) error {
+//
+// jobsMissing is what CheckJobAccess found the operator may not do with Jobs,
+// or empty. Without Jobs, configurations are applied unchecked, and a deleted
+// agent does not wait for its baseline file to be removed.
+//
+// cleanupImage is the image of the pods that remove that file; empty takes
+// DefaultBaselineCleanupImage.
+func SetupAgentControllers(mgr ctrl.Manager, clusterID, jobsMissing, cleanupImage string) error {
 	if err := ValidateClusterID(clusterID); err != nil {
 		return err
 	}
 	agents := &SynapseAgentReconciler{
-		Client:    mgr.GetClient(),
-		Recorder:  mgr.GetEventRecorderFor("synapse-agent"),
-		ClusterID: clusterID,
+		Client:       mgr.GetClient(),
+		Reader:       mgr.GetAPIReader(),
+		Recorder:     mgr.GetEventRecorderFor("synapse-agent"),
+		ClusterID:    clusterID,
+		CleanupImage: cleanupImage,
+		Checker:      &jobChecker{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()},
+	}
+	if jobsMissing != "" {
+		mgr.GetLogger().Info("the operator may not use Jobs: configurations are not checked before they are applied (policy Required holds them). The role that allows it is in "+agentRoleInstall, "missing", jobsMissing)
+		agents.Checker = noJobsChecker{Missing: jobsMissing, Install: agentRoleInstall}
+		agents.NoJobs = true
 	}
 	if err := agents.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("agent controller: %w", err)
@@ -100,6 +119,17 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return err
 		}
 	}
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseAgent{}, agentSnippetConfigMapIndex,
+		func(obj client.Object) []string {
+			a := obj.(*synapsev1alpha1.SynapseAgent)
+			if a.Spec.Snippet == nil {
+				return nil
+			}
+			return []string{a.Spec.Snippet.FlowByAxon.ConfigMapRef.Name}
+		})
+	if err != nil {
+		return err
+	}
 	// What an agent reads is the user's, not the agent's, so it is found
 	// through an index rather than through ownership.
 	readersOf := func(kind string, indexes ...string) handler.EventHandler {
@@ -127,7 +157,7 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return agentRequests(agents.Items, takesHomeNetFromCluster)
 	})
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		Named("synapse-agent").
 		// Only the spec: this controller's own status writes are not news.
 		For(&synapsev1alpha1.SynapseAgent{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -135,10 +165,14 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&corev1.Secret{}).
 		Watches(&corev1.Secret{}, readersOf("Secret", agentAPIKeySecretIndex, agentRuleSecretIndex)).
-		Watches(&corev1.ConfigMap{}, readersOf("ConfigMap", agentRuleConfigMapIndex), builder.OnlyMetadata).
+		Watches(&corev1.ConfigMap{}, readersOf("ConfigMap", agentRuleConfigMapIndex, agentSnippetConfigMapIndex), builder.OnlyMetadata).
 		Watches(&corev1.Node{}, followCluster, builder.WithPredicates(agentNodePredicate())).
-		Watches(&corev1.Service{}, followCluster, builder.WithPredicates(agentServicePredicate())).
-		Complete(r)
+		Watches(&corev1.Service{}, followCluster, builder.WithPredicates(agentServicePredicate()))
+	// A watch on Jobs the operator may not list stops the manager.
+	if !r.NoJobs {
+		b = b.Owns(&batchv1.Job{})
+	}
+	return b.Complete(r)
 }
 
 // takesHomeNetFromCluster is true for an agent whose HOME_NET is not typed.

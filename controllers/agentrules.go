@@ -65,6 +65,26 @@ type ruleReaders struct {
 	configMaps, secrets client.Reader
 }
 
+// readConfigMapData returns the keys of a ConfigMap, text and binary. found is
+// false for a ConfigMap that does not exist.
+func readConfigMapData(ctx context.Context, rd client.Reader, namespace, name string) (data map[string][]byte, found bool, err error) {
+	var cm corev1.ConfigMap
+	if err := rd.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	data = map[string][]byte{}
+	for k, v := range cm.Data {
+		data[k] = []byte(v)
+	}
+	for k, v := range cm.BinaryData {
+		data[k] = v
+	}
+	return data, true, nil
+}
+
 // readRuleSource returns the keys of one source. A reason other than "" is
 // something the user has to fix; an error is worth a retry.
 func readRuleSource(ctx context.Context, rd ruleReaders, agent *synapsev1alpha1.SynapseAgent, src synapsev1alpha1.AgentIDSRuleSource) (kind, name string, data map[string][]byte, reason, message string, err error) {
@@ -72,19 +92,14 @@ func readRuleSource(ctx context.Context, rd ruleReaders, agent *synapsev1alpha1.
 	switch {
 	case src.ConfigMapRef != nil:
 		kind, name = "ConfigMap", src.ConfigMapRef.Name
-		var cm corev1.ConfigMap
-		if err := rd.configMaps.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, &cm); err != nil {
-			if apierrors.IsNotFound(err) {
-				return kind, name, nil, ReasonRulesSourceNotFound, fmt.Sprintf("ConfigMap %q not found", name), nil
-			}
+		cmData, found, err := readConfigMapData(ctx, rd.configMaps, agent.Namespace, name)
+		if err != nil {
 			return kind, name, nil, "", "", err
 		}
-		for k, v := range cm.Data {
-			data[k] = []byte(v)
+		if !found {
+			return kind, name, nil, ReasonRulesSourceNotFound, fmt.Sprintf("ConfigMap %q not found", name), nil
 		}
-		for k, v := range cm.BinaryData {
-			data[k] = v
-		}
+		data = cmData
 	case src.SecretRef != nil:
 		kind, name = "Secret", src.SecretRef.Name
 		var secret corev1.Secret
@@ -159,15 +174,31 @@ func ruleBytes(files []agentRuleFile) int {
 }
 
 // checkAgentSecretSize is for after the render. The API server caps the sum
-// of a Secret's values at 1 MiB, and config.yaml, which lists every rule
-// file, is one of them.
-func checkAgentSecretSize(config []byte, files []agentRuleFile) (reason, message string) {
-	rules := ruleBytes(files)
-	if len(config)+rules <= agentSecretLimit {
+// of a Secret's values at 1 MiB, and config.yaml, which lists every rule and
+// snippet file, is one of them.
+func checkAgentSecretSize(config []byte, rules, snippets []agentRuleFile) (reason, message string) {
+	ruleSize, snippetSize := ruleBytes(rules), ruleBytes(snippets)
+	total := len(config) + ruleSize + snippetSize
+	if total <= agentSecretLimit {
 		return "", ""
 	}
-	return ReasonRulesTooLarge, fmt.Sprintf("spec.ids.rules: the config.yaml (%d bytes) and the rule files (%d bytes) add up to %d bytes, over the limit of %d bytes for the Secret that holds them",
-		len(config), rules, len(config)+rules, agentSecretLimit)
+	if len(snippets) == 0 {
+		return ReasonRulesTooLarge, fmt.Sprintf("spec.ids.rules: the config.yaml (%d bytes) and the rule files (%d bytes) add up to %d bytes, over the limit of %d bytes for the Secret that holds them",
+			len(config), ruleSize, total, agentSecretLimit)
+	}
+	return ReasonSnippetTooLarge, fmt.Sprintf("spec.snippet: the config.yaml (%d bytes), the rule files (%d bytes) and the snippet files (%d bytes) add up to %d bytes, over the limit of %d bytes for the Secret that holds them",
+		len(config), ruleSize, snippetSize, total, agentSecretLimit)
+}
+
+// checkProxySecretSize is checkAgentSecretSize for a proxy, whose config
+// Secret holds config.yaml and the snippet files.
+func checkProxySecretSize(config []byte, snippets []agentRuleFile) (reason, message string) {
+	size := ruleBytes(snippets)
+	if total := len(config) + size; total > agentSecretLimit {
+		return ReasonSnippetTooLarge, fmt.Sprintf("spec.snippet: the config.yaml (%d bytes) and the snippet files (%d bytes) add up to %d bytes, over the limit of %d bytes for the Secret that holds them",
+			len(config), size, total, agentSecretLimit)
+	}
+	return "", ""
 }
 
 // agentRuleFileNames lists the names of files, for the render.

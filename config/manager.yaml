@@ -32,6 +32,10 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - "--leader-elect"
+            # Only with --agent-controller: the image that removes the baseline
+            # file of a deleted SynapseAgent with removeOnDelete. The agent's
+            # imagePullSecrets must reach its registry, or point this at a mirror.
+            - "--baseline-cleanup-image=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
           env:
             - name: SYNAPSE_CLUSTER_ID
               valueFrom:

@@ -120,6 +120,7 @@ func (r *IngressReconciler) renderGateways(ctx context.Context, m *renderModel) 
 	for i := range rtList.Items {
 		rt := &rtList.Items[i]
 		var boundParent *gwv1.ParentReference
+		var boundNS string
 		for j := range rt.Spec.ParentRefs {
 			p := &rt.Spec.ParentRefs[j]
 			if p.Kind != nil && *p.Kind != "Gateway" {
@@ -130,7 +131,7 @@ func (r *IngressReconciler) renderGateways(ctx context.Context, m *renderModel) 
 				ns = string(*p.Namespace)
 			}
 			if ourGW[types.NamespacedName{Namespace: ns, Name: string(p.Name)}] {
-				boundParent = p
+				boundParent, boundNS = p, ns
 				break
 			}
 		}
@@ -141,6 +142,7 @@ func (r *IngressReconciler) renderGateways(ctx context.Context, m *renderModel) 
 		a := parseAnnotations(rt.Annotations)
 		r.reportRedirectCode(ctx, rt, a)
 		r.reportUpstreamTLS(ctx, rt, a)
+		r.reportRouteSwitches(ctx, rt, a)
 		r.reportHSTS(rt, a)
 		r.resolveUpstreamCA(ctx, m, rt, &a)
 		r.dropStickyWithoutKey(rt, &a)
@@ -188,7 +190,7 @@ func (r *IngressReconciler) renderGateways(ctx context.Context, m *renderModel) 
 						continue
 					}
 					if m.addRoute(host, path, servers, a, req, resp) {
-						r.routeProgrammed(m, rt, host, a)
+						r.routeProgrammed(m, rt, host, a, boundNS)
 					} else {
 						logger.Info("route conflict ignored (first-writer-wins; Ingress/earlier source kept)",
 							"host", host, "path", path, "httproute", rt.Namespace+"/"+rt.Name)
@@ -206,7 +208,7 @@ func (r *IngressReconciler) renderGateways(ctx context.Context, m *renderModel) 
 				for _, h := range hostnames {
 					host := string(h)
 					if m.addRegexRoute(host, rx, servers, a, req, resp) {
-						r.routeProgrammed(m, rt, host, a)
+						r.routeProgrammed(m, rt, host, a, boundNS)
 					} else {
 						logger.Info("regex route conflict ignored (first-writer-wins; Ingress/earlier source kept)",
 							"host", host, "regex", rx, "httproute", rt.Namespace+"/"+rt.Name)
@@ -368,6 +370,11 @@ func (r *IngressReconciler) gwBackend(routeNS string, br gwv1.HTTPBackendRef) (s
 // ruleServiceNames lists the distinct Service names of the backends of rule
 // that get traffic, in order.
 func (r *IngressReconciler) ruleServiceNames(rt *gwv1.HTTPRoute, rule gwv1.HTTPRouteRule) []string {
+	return serviceNames(rt, rule, r.ClusterDomain)
+}
+
+// serviceNames is ruleServiceNames for a cluster domain.
+func serviceNames(rt *gwv1.HTTPRoute, rule gwv1.HTTPRouteRule, clusterDomain string) []string {
 	var names []string
 	for _, br := range rule.BackendRefs {
 		if br.Weight != nil && *br.Weight <= 0 {
@@ -377,7 +384,7 @@ func (r *IngressReconciler) ruleServiceNames(rt *gwv1.HTTPRoute, rule gwv1.HTTPR
 		if !ok {
 			continue
 		}
-		fqdn := serviceFQDN(ns, name, r.ClusterDomain)
+		fqdn := serviceFQDN(ns, name, clusterDomain)
 		if !slices.Contains(names, fqdn) {
 			names = append(names, fqdn)
 		}

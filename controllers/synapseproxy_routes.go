@@ -28,6 +28,12 @@ func proxyUpstreamsName(proxy *synapsev1alpha1.SynapseProxy) types.NamespacedNam
 	return types.NamespacedName{Namespace: proxy.Namespace, Name: proxy.Name + "-upstreams"}
 }
 
+// proxyResponsePagesName is the operator's own copy of the response pages
+// the proxy has accepted. It is not mounted anywhere.
+func proxyResponsePagesName(proxy *synapsev1alpha1.SynapseProxy) types.NamespacedName {
+	return types.NamespacedName{Namespace: proxy.Namespace, Name: proxy.Name + "-response-pages"}
+}
+
 func proxyCertsName(proxy *synapsev1alpha1.SynapseProxy) types.NamespacedName {
 	return types.NamespacedName{Namespace: proxy.Namespace, Name: proxy.Name + "-certs"}
 }
@@ -114,6 +120,7 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		StatusAddresses:          addresses,
 		Recorder:                 r.Recorder,
 		HostOwnership:            proxy.Spec.HostOwnership != "None",
+		GatewayHSTSDelegation:    proxy.Spec.GatewayHSTSDelegation,
 		HostClaims:               proxyHostClaimsName(&proxy),
 		LedgerReader:             r.Reader,
 		RecordClaims:             true,
@@ -130,6 +137,14 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if h := proxy.Spec.HSTS; h != nil {
 		render.DefaultHSTS = &DefaultHSTS{MaxAgeSeconds: h.MaxAgeSeconds, IncludeSubdomains: h.IncludeSubdomains, Preload: h.Preload}
 	}
+	if d := proxy.Spec.RouteDefaults; d != nil {
+		render.DefaultForwardedFor, render.DefaultCircuitBreaker = d.ForwardedFor, d.CircuitBreaker
+	}
+	if proxy.Spec.ResponsePages != nil {
+		if render.ResponsePages, err = r.acceptedResponsePages(ctx, &proxy); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	var (
 		gatewayIn     gatewayInputs
 		gatewayStatus gatewayStatuses
@@ -140,8 +155,19 @@ func (r *SynapseRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			return ctrl.Result{}, err
 		}
 		render.ExtraClaims = gatewayIn.claims
-		render.RenderExtra = func(_ context.Context, m *renderModel) error {
+		render.RenderExtra = func(ctx context.Context, m *renderModel) error {
 			gatewayStatus = translateGateways(gatewayIn, m)
+			for i := range gatewayIn.routes {
+				rt := &gatewayIn.routes[i]
+				if refused := gatewayStatus.routeSwitchRefused[client.ObjectKeyFromObject(rt)]; len(refused) > 0 {
+					render.reportRouteSwitches(ctx, rt, annSettings{routeSwitchRefused: refused})
+				}
+				if refused := gatewayStatus.annotationRefused[client.ObjectKeyFromObject(rt)]; len(refused) > 0 {
+					render.reportUnsupportedAnnotations(ctx, rt, refused)
+				}
+				render.reportGatewayEvents(ctx, rt, gatewayStatus.annotationEvents[client.ObjectKeyFromObject(rt)])
+			}
+			render.settleProgrammed(ctx, m, gatewayIn.routes, gatewayStatus)
 			// Rendered from a lookup that failed, the routes would lack a
 			// backend that is there: nothing is written, and it is retried.
 			return lookups()
@@ -230,6 +256,30 @@ func (r *SynapseRouteReconciler) proxyAddresses(ctx context.Context, proxy *syna
 		}
 	}
 	return out, nil
+}
+
+// acceptedResponsePages reads the copy of the pages that passed the check.
+// The user's ConfigMap is never read here. A copy that the proxy does not
+// control, or that does not hold together, is not served.
+func (r *SynapseRouteReconciler) acceptedResponsePages(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy) (*responsePageSet, error) {
+	var cm corev1.ConfigMap
+	if err := r.Get(ctx, proxyResponsePagesName(proxy), &cm); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	ignore := func(why string) (*responsePageSet, error) {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(proxy, corev1.EventTypeWarning, "ResponsePagesIgnored", "ConfigMap %s %s: no response pages are served from it", cm.Name, why)
+		}
+		return nil, nil
+	}
+	if !metav1.IsControlledBy(&cm, proxy) {
+		return ignore("is not controlled by the proxy")
+	}
+	set, err := parseAcceptedResponsePages(&cm)
+	if err != nil {
+		return ignore(err.Error())
+	}
+	return set, nil
 }
 
 // forgetProxyGauges drops the per-proxy series of a proxy that is gone.
