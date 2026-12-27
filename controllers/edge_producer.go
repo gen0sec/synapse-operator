@@ -495,7 +495,8 @@ func workloadSet(pods []corev1.Pod) map[string]struct{} {
 // A NAMED port resolves, by name and container-port protocol, to the
 // containerPort number(s) it names on the destination pods; one that resolves
 // to nothing widens to any port of its protocol, so a flow on the real port is
-// never a false violation. SCTP and other protocols have no token: an entry
+// never a false violation. A port with an endPort is a range, which has no
+// token, so it widens to any port of its protocol too. SCTP and other protocols have no token: an entry
 // that is filtered out emits nothing.
 func portStrings(ports []networkingv1.NetworkPolicyPort, dstPods []corev1.Pod) []string {
 	if len(ports) == 0 {
@@ -523,7 +524,7 @@ func portStrings(ports []networkingv1.NetworkPolicyPort, dstPods []corev1.Pod) [
 		default:
 			continue
 		}
-		if p.Port == nil {
+		if p.Port == nil || p.EndPort != nil {
 			add("*" + suffix)
 			continue
 		}

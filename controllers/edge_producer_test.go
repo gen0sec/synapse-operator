@@ -299,6 +299,40 @@ func TestBuildEdgeDocSCTPEntryDoesNotDropLaterPorts(t *testing.T) {
 	}
 }
 
+func TestBuildEdgeDocEndPortWidens(t *testing.T) {
+	port, end := intstr.FromInt(8000), int32(8100)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{{Port: &port, EndPort: &end, Protocol: protoPtr(corev1.ProtocolTCP)}})
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : *")
+}
+
+func TestBuildEdgeDocUDPEndPortWidensUDPOnly(t *testing.T) {
+	port, end := intstr.FromInt(5000), int32(5100)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{{Port: &port, EndPort: &end, Protocol: protoPtr(corev1.ProtocolUDP)}})
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : */udp")
+}
+
+func TestBuildEdgeDocSCTPEndPortEmitsNothing(t *testing.T) {
+	port, end := intstr.FromInt(3868), int32(3900)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{{Port: &port, EndPort: &end, Protocol: protoPtr(corev1.ProtocolSCTP)}})
+	doc, _, count := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc)
+	if count != 0 {
+		t.Errorf("count = %d, want 0", count)
+	}
+}
+
+func TestBuildEdgeDocPortWithoutEndPortUnchanged(t *testing.T) {
+	tcp, udp := intstr.FromInt(8000), intstr.FromInt(5000)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{
+		{Port: &tcp, Protocol: protoPtr(corev1.ProtocolTCP)},
+		{Port: &udp, Protocol: protoPtr(corev1.ProtocolUDP)},
+	})
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : 5000/udp", "E shop/frontend > shop/api : 8000")
+}
+
 func TestBuildEdgeDocEmptyPortsAllowBothProtocols(t *testing.T) {
 	nps, pods := protoFixture(nil)
 	doc, _, _ := buildEdgeDoc(nps, pods, nil)

@@ -717,6 +717,7 @@ P udp
 - A bare port (`53`) or `*` is TCP. A UDP port is `53/udp`, and any UDP port is `*/udp`. The producer never writes `/tcp`.
 - A rule with no `ports` allows both protocols and writes `*` and `*/udp`. A port entry with a protocol and no port writes `*` or `*/udp`.
 - A named port resolves by its name and the container port's protocol. One that resolves to nothing widens to any port of its protocol.
+- A port with `endPort` is a range. It has no token, so it widens to `*` for TCP or `*/udp` for UDP. An SCTP range is skipped.
 - SCTP ports are skipped. A rule whose every port is skipped writes no `E` line, and its workloads stay governed.
 - `P udp` is always present. It says the list covers UDP.
 - Release note: a TCP flow to a port that a policy opens only for UDP or SCTP is no longer declared. Earlier versions wrote such a port as TCP.
