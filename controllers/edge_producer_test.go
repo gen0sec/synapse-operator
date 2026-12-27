@@ -282,6 +282,23 @@ func TestBuildEdgeDocSCTPPortEmitsNoEdge(t *testing.T) {
 	}
 }
 
+func TestBuildEdgeDocSCTPEntryDoesNotDropLaterPorts(t *testing.T) {
+	sctp, dns, web := intstr.FromInt(3868), intstr.FromInt(53), intstr.FromInt(80)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{
+		{Port: &sctp, Protocol: protoPtr(corev1.ProtocolSCTP)},
+		{Port: &dns, Protocol: protoPtr(corev1.ProtocolUDP)},
+		{Port: &web, Protocol: protoPtr(corev1.ProtocolTCP)},
+	})
+	doc, _, count := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : 53/udp", "E shop/frontend > shop/api : 80")
+	if count != 2 {
+		t.Errorf("count = %d, want 2", count)
+	}
+	if strings.Contains(doc, "3868") {
+		t.Errorf("the SCTP port must not be declared:\n%s", doc)
+	}
+}
+
 func TestBuildEdgeDocEmptyPortsAllowBothProtocols(t *testing.T) {
 	nps, pods := protoFixture(nil)
 	doc, _, _ := buildEdgeDoc(nps, pods, nil)
