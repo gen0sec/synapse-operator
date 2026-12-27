@@ -14,11 +14,13 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 )
 
 func main() {
@@ -27,6 +29,25 @@ func main() {
 	if dir := os.Getenv("SERVE_DIR"); dir != "" {
 		http.Handle("/file/", http.StripPrefix("/file/", http.FileServer(http.Dir(dir))))
 	}
+	var mu sync.Mutex
+	var captured []byte
+	uploads := 0
+	http.HandleFunc("/policy-edges/upload", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if r.Method != http.MethodPut || err != nil {
+			http.Error(w, "want a PUT with a body", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		captured, uploads = body, uploads+1
+		mu.Unlock()
+	})
+	http.HandleFunc("/captured", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("X-Uploads", fmt.Sprint(uploads))
+		w.Write(captured)
+	})
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Backend", name)
 		w.Header().Set("X-Backend-Pod", pod)
