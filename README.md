@@ -705,6 +705,22 @@ East-west visibility shows which workload talks to which inside the cluster. Two
 - **A producer without a key starts, logs once and stays idle.** It reads the key at start, so creating the Secret later changes nothing until the producers restart: `kubectl -n synapse-os rollout restart deployment/synapse-operator-producers`.
 - **`--download-api-url`** is the base URL they upload to. It defaults to `https://api.gen0sec.com/v1`, the same URL the agent downloads from. If you change it, the agent MUST download from the same place: set `platform.identity.url` and `platform.policy_edges.url` in `spec.config`.
 
+**The declared-edge format.** `--edge-producer` writes one line per declared edge and per governed workload:
+
+```
+E <srcns>/<srcwl> > <dstns>/<dstwl> : <port>
+G <dstns>/<dstwl>
+S <srcns>/<srcwl>
+P udp
+```
+
+- A bare port (`53`) or `*` is TCP. A UDP port is `53/udp`, and any UDP port is `*/udp`. The producer never writes `/tcp`.
+- A rule with no `ports` allows both protocols and writes `*` and `*/udp`. A port entry with a protocol and no port writes `*` or `*/udp`.
+- A named port resolves by its name and the container port's protocol. One that resolves to nothing widens to any port of its protocol.
+- SCTP ports are skipped. A rule whose every port is skipped writes no `E` line, and its workloads stay governed.
+- `P udp` is always present. It says the list covers UDP.
+- Release note: a TCP flow to a port that a policy opens only for UDP or SCTP is no longer declared. Earlier versions wrote such a port as TCP.
+
 **The cluster id.** Several clusters in one workspace overwrite each other's data unless each has its own id. `--cluster-id` (or the `SYNAPSE_CLUSTER_ID` variable, which a given flag beats, an empty flag included) scopes the uploads of the producers. Empty is the shared path. An id with a control character is refused at start.
 
 - The agent MUST read the same id. `spec.platform.identity.cluster` sets it. Left empty on an agent with `spec.platform.identity.enabled: true`, it takes the operator's id.

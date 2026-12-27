@@ -246,9 +246,13 @@ func (r *EdgeProducerReconciler) postDelta(ctx context.Context, d EdgeDelta) err
 // content) plus the edge count. The line format matches the agent's edge_set
 // parser:
 //
-//	E <srcns>/<srcwl> > <dstns>/<dstwl> : <port>
+//	E <srcns>/<srcwl> > <dstns>/<dstwl> : <port>[/udp]
 //	G <dstns>/<dstwl>
 //	S <srcns>/<srcwl>
+//	P udp
+//
+// A bare port (or `*`) is TCP; `/tcp` is never emitted. `P udp` says the list
+// covers UDP, and is always present.
 func computeEdgeLines(nps []networkingv1.NetworkPolicy, pods []corev1.Pod, namespaces []corev1.Namespace) ([]string, int) {
 	edges := map[string]struct{}{}
 	governedDst := map[string]struct{}{}
@@ -263,7 +267,8 @@ func computeEdgeLines(nps []networkingv1.NetworkPolicy, pods []corev1.Pod, names
 		func(ref string) { governedSrc[ref] = struct{}{} },
 	)
 
-	lines := make([]string, 0, len(edges)+len(governedDst)+len(governedSrc))
+	lines := make([]string, 0, len(edges)+len(governedDst)+len(governedSrc)+1)
+	lines = append(lines, "P udp")
 	for e := range edges {
 		lines = append(lines, e)
 	}
@@ -484,14 +489,17 @@ func workloadSet(pods []corev1.Pod) map[string]struct{} {
 	return out
 }
 
-// portStrings renders the rule's ports. Empty -> any (`*`); a numeric port ->
-// its number; a NAMED port -> the containerPort number(s) it resolves to on the
-// destination pods (so the edge is constrained to the real port, not widened);
-// a named port that resolves to nothing -> any (`*`), conservatively so a flow
-// on the real port is never a false violation.
+// portStrings renders the rule's ports as edge-line port tokens. A TCP port
+// (protocol nil or TCP) is its bare number, a UDP port is `N/udp`, and `*` and
+// `*/udp` are any port of that protocol. An empty list allows both protocols.
+// A NAMED port resolves, by name and container-port protocol, to the
+// containerPort number(s) it names on the destination pods; one that resolves
+// to nothing widens to any port of its protocol, so a flow on the real port is
+// never a false violation. SCTP and other protocols have no token: an entry
+// that is filtered out emits nothing.
 func portStrings(ports []networkingv1.NetworkPolicyPort, dstPods []corev1.Pod) []string {
 	if len(ports) == 0 {
-		return []string{"*"}
+		return []string{"*", "*/udp"}
 	}
 	seen := map[string]struct{}{}
 	var out []string
@@ -503,36 +511,53 @@ func portStrings(ports []networkingv1.NetworkPolicyPort, dstPods []corev1.Pod) [
 	}
 	for i := range ports {
 		p := &ports[i]
+		proto := corev1.ProtocolTCP
+		if p.Protocol != nil {
+			proto = *p.Protocol
+		}
+		suffix := ""
+		switch proto {
+		case corev1.ProtocolTCP:
+		case corev1.ProtocolUDP:
+			suffix = "/udp"
+		default:
+			continue
+		}
 		if p.Port == nil {
-			add("*")
+			add("*" + suffix)
 			continue
 		}
 		if p.Port.Type == intstr.Int {
-			add(fmt.Sprintf("%d", p.Port.IntValue()))
+			add(fmt.Sprintf("%d%s", p.Port.IntValue(), suffix))
 			continue
 		}
-		nums := resolveNamedPort(dstPods, p.Port.StrVal)
+		nums := resolveNamedPort(dstPods, p.Port.StrVal, proto)
 		if len(nums) == 0 {
-			add("*") // unresolved named port -> conservative any
+			add("*" + suffix) // unresolved named port -> any port of its protocol
 			continue
 		}
 		for _, n := range nums {
-			add(fmt.Sprintf("%d", n))
+			add(fmt.Sprintf("%d%s", n, suffix))
 		}
 	}
 	return out
 }
 
 // resolveNamedPort returns the distinct containerPort numbers that carry `name`
-// across the destination pods (a NetworkPolicy named port matches the target
-// pod's named containerPort).
-func resolveNamedPort(pods []corev1.Pod, name string) []int32 {
+// with protocol `proto` across the destination pods (a NetworkPolicy named port
+// matches the target pod's named containerPort; an empty container-port
+// protocol is TCP).
+func resolveNamedPort(pods []corev1.Pod, name string, proto corev1.Protocol) []int32 {
 	seen := map[int32]struct{}{}
 	var out []int32
 	for i := range pods {
 		for ci := range pods[i].Spec.Containers {
 			for _, cp := range pods[i].Spec.Containers[ci].Ports {
-				if cp.Name == name {
+				cpProto := cp.Protocol
+				if cpProto == "" {
+					cpProto = corev1.ProtocolTCP
+				}
+				if cp.Name == name && cpProto == proto {
 					if _, ok := seen[cp.ContainerPort]; !ok {
 						seen[cp.ContainerPort] = struct{}{}
 						out = append(out, cp.ContainerPort)

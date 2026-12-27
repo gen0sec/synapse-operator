@@ -1,0 +1,37 @@
+## tcp
+# NetworkPolicy-derived declared-edge allow-list
+E shop/frontend > shop/api : 443
+E shop/frontend > shop/api : 80
+G shop/api
+P udp
+## udp
+# NetworkPolicy-derived declared-edge allow-list
+E shop/frontend > shop/api : 53/udp
+G shop/api
+P udp
+## both-one-port
+# NetworkPolicy-derived declared-edge allow-list
+E shop/frontend > shop/api : 53
+E shop/frontend > shop/api : 53/udp
+G shop/api
+P udp
+## empty-ports
+# NetworkPolicy-derived declared-edge allow-list
+E shop/frontend > shop/api : *
+E shop/frontend > shop/api : */udp
+G shop/api
+P udp
+## protocol-only
+# NetworkPolicy-derived declared-edge allow-list
+E shop/frontend > shop/api : */udp
+G shop/api
+P udp
+## named
+# NetworkPolicy-derived declared-edge allow-list
+E shop/frontend > shop/api : 5353/udp
+G shop/api
+P udp
+## sctp
+# NetworkPolicy-derived declared-edge allow-list
+G shop/api
+P udp

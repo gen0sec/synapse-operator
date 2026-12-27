@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -192,5 +193,231 @@ func TestBuildEdgeDocEmptyFromIsAllowAll(t *testing.T) {
 	doc, _, _ := buildEdgeDoc(nps, pods, nil)
 	if !strings.Contains(doc, "E */* > shop/ingress : 443") {
 		t.Errorf("empty-from should emit allow-from-all edge:\n%s", doc)
+	}
+}
+
+func protoPtr(p corev1.Protocol) *corev1.Protocol { return &p }
+
+// protoFixture is a frontend -> api ingress policy with the given ports.
+func protoFixture(ports []networkingv1.NetworkPolicyPort, containerPorts ...corev1.ContainerPort) ([]networkingv1.NetworkPolicy, []corev1.Pod) {
+	apiPod := pod("api-aaa", "shop", map[string]string{"app": "api"}, "api-7d9f8c6b5")
+	apiPod.Spec.Containers = []corev1.Container{{Name: "api", Ports: containerPorts}}
+	pods := []corev1.Pod{
+		apiPod,
+		pod("frontend-bbb", "shop", map[string]string{"app": "frontend"}, "frontend-5f4b9c8d2"),
+	}
+	nps := []networkingv1.NetworkPolicy{{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-allow", Namespace: "shop"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "frontend"}},
+				}},
+				Ports: ports,
+			}},
+		},
+	}}
+	return nps, pods
+}
+
+// edgeLinesOf returns the `E` lines of a document, in document order.
+func edgeLinesOf(doc string) []string {
+	var out []string
+	for _, l := range strings.Split(doc, "\n") {
+		if strings.HasPrefix(l, "E ") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func wantEdgeLines(t *testing.T, doc string, want ...string) {
+	t.Helper()
+	got := edgeLinesOf(doc)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("edge lines:\n got  %q\n want %q\n%s", got, want, doc)
+	}
+	if strings.Contains(doc, "/tcp") {
+		t.Errorf("document must never carry /tcp:\n%s", doc)
+	}
+}
+
+func TestBuildEdgeDocUDPPort(t *testing.T) {
+	port := intstr.FromInt(53)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{{Port: &port, Protocol: protoPtr(corev1.ProtocolUDP)}})
+	doc, _, count := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : 53/udp")
+	if count != 1 {
+		t.Errorf("count = %d, want 1", count)
+	}
+	if !strings.Contains(doc, "G shop/api") {
+		t.Errorf("api should stay governed:\n%s", doc)
+	}
+}
+
+func TestBuildEdgeDocTCPAndUDPSamePort(t *testing.T) {
+	port := intstr.FromInt(53)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{
+		{Port: &port, Protocol: protoPtr(corev1.ProtocolTCP)},
+		{Port: &port, Protocol: protoPtr(corev1.ProtocolUDP)},
+	})
+	doc, _, count := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : 53", "E shop/frontend > shop/api : 53/udp")
+	if count != 2 {
+		t.Errorf("count = %d, want 2", count)
+	}
+}
+
+func TestBuildEdgeDocSCTPPortEmitsNoEdge(t *testing.T) {
+	port := intstr.FromInt(3868)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{{Port: &port, Protocol: protoPtr(corev1.ProtocolSCTP)}})
+	doc, _, count := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc)
+	if count != 0 {
+		t.Errorf("count = %d, want 0", count)
+	}
+	if !strings.Contains(doc, "G shop/api") {
+		t.Errorf("governed mark must stay when every port is filtered:\n%s", doc)
+	}
+}
+
+func TestBuildEdgeDocEmptyPortsAllowBothProtocols(t *testing.T) {
+	nps, pods := protoFixture(nil)
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : *", "E shop/frontend > shop/api : */udp")
+}
+
+func TestBuildEdgeDocProtocolOnlyPort(t *testing.T) {
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{{Protocol: protoPtr(corev1.ProtocolUDP)}})
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : */udp")
+
+	nps, pods = protoFixture([]networkingv1.NetworkPolicyPort{{Protocol: protoPtr(corev1.ProtocolTCP)}})
+	doc, _, _ = buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : *")
+}
+
+func TestBuildEdgeDocNamedPortMatchesProtocol(t *testing.T) {
+	named := intstr.FromString("dns")
+	nps, pods := protoFixture(
+		[]networkingv1.NetworkPolicyPort{{Port: &named, Protocol: protoPtr(corev1.ProtocolUDP)}},
+		corev1.ContainerPort{Name: "dns", ContainerPort: 5353, Protocol: corev1.ProtocolTCP},
+		corev1.ContainerPort{Name: "dns", ContainerPort: 53, Protocol: corev1.ProtocolUDP},
+	)
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : 53/udp")
+
+	// A container port with no protocol is TCP.
+	nps, pods = protoFixture(
+		[]networkingv1.NetworkPolicyPort{{Port: &named}},
+		corev1.ContainerPort{Name: "dns", ContainerPort: 5353},
+		corev1.ContainerPort{Name: "dns", ContainerPort: 53, Protocol: corev1.ProtocolUDP},
+	)
+	doc, _, _ = buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : 5353")
+}
+
+func TestBuildEdgeDocNamedUDPPortUnresolvedWidensUDPOnly(t *testing.T) {
+	named := intstr.FromString("dns")
+	// The only container port named dns is TCP, so the UDP name is unresolved.
+	nps, pods := protoFixture(
+		[]networkingv1.NetworkPolicyPort{{Port: &named, Protocol: protoPtr(corev1.ProtocolUDP)}},
+		corev1.ContainerPort{Name: "dns", ContainerPort: 5353, Protocol: corev1.ProtocolTCP},
+	)
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : */udp")
+}
+
+func TestBuildEdgeDocEgressUDP(t *testing.T) {
+	pods := []corev1.Pod{
+		pod("frontend-aaa", "shop", map[string]string{"app": "frontend"}, "frontend-7d9f8c6b5"),
+		pod("api-bbb", "shop", map[string]string{"app": "api"}, "api-5f4b9c8d2"),
+	}
+	port := intstr.FromInt(53)
+	nps := []networkingv1.NetworkPolicy{{
+		ObjectMeta: metav1.ObjectMeta{Name: "frontend-egress", Namespace: "shop"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "frontend"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			Egress: []networkingv1.NetworkPolicyEgressRule{{
+				To: []networkingv1.NetworkPolicyPeer{{
+					PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{{Port: &port, Protocol: protoPtr(corev1.ProtocolUDP)}},
+			}},
+		},
+	}}
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	wantEdgeLines(t, doc, "E shop/frontend > shop/api : 53/udp")
+	if !strings.Contains(doc, "S shop/frontend") {
+		t.Errorf("frontend should be egress-governed:\n%s", doc)
+	}
+}
+
+func TestBuildEdgeDocCarriesUDPCoverageMarker(t *testing.T) {
+	// Even with no policies at all, the document says the list covers UDP.
+	doc, _, _ := buildEdgeDoc(nil, nil, nil)
+	if !strings.Contains("\n"+doc, "\nP udp\n") {
+		t.Errorf("document must carry the `P udp` record:\n%s", doc)
+	}
+	nps, pods := protoFixture(nil)
+	doc, _, count := buildEdgeDoc(nps, pods, nil)
+	if strings.Count(doc, "P udp\n") != 1 {
+		t.Errorf("want exactly one `P udp` record:\n%s", doc)
+	}
+	if count != 2 {
+		t.Errorf("the marker must not count as an edge: count = %d, want 2", count)
+	}
+}
+
+func TestBuildEdgeDocTCPLinesUnchanged(t *testing.T) {
+	p80, p443 := intstr.FromInt(80), intstr.FromInt(443)
+	nps, pods := protoFixture([]networkingv1.NetworkPolicyPort{
+		{Port: &p80},
+		{Port: &p443, Protocol: protoPtr(corev1.ProtocolTCP)},
+	})
+	doc, _, _ := buildEdgeDoc(nps, pods, nil)
+	want := "# NetworkPolicy-derived declared-edge allow-list\n" +
+		"E shop/frontend > shop/api : 443\n" +
+		"E shop/frontend > shop/api : 80\n" +
+		"G shop/api\n" +
+		"P udp\n"
+	if doc != want {
+		t.Errorf("TCP-only document changed:\n got  %q\n want %q", doc, want)
+	}
+}
+
+func TestBuildEdgeDocGolden(t *testing.T) {
+	p80, p53, p443 := intstr.FromInt(80), intstr.FromInt(53), intstr.FromInt(443)
+	p3868, named := intstr.FromInt(3868), intstr.FromString("dns")
+	cp := []corev1.ContainerPort{{Name: "dns", ContainerPort: 5353, Protocol: corev1.ProtocolUDP}}
+	udp, tcp, sctp := protoPtr(corev1.ProtocolUDP), protoPtr(corev1.ProtocolTCP), protoPtr(corev1.ProtocolSCTP)
+
+	mk := func(name string, ports []networkingv1.NetworkPolicyPort, c ...corev1.ContainerPort) string {
+		nps, pods := protoFixture(ports, c...)
+		nps[0].Name = name
+		nps[0].Spec.PodSelector.MatchLabels = map[string]string{"app": "api"}
+		doc, _, _ := buildEdgeDoc(nps, pods, nil)
+		return "## " + name + "\n" + doc
+	}
+	got := strings.Join([]string{
+		mk("tcp", []networkingv1.NetworkPolicyPort{{Port: &p80}, {Port: &p443, Protocol: tcp}}),
+		mk("udp", []networkingv1.NetworkPolicyPort{{Port: &p53, Protocol: udp}}),
+		mk("both-one-port", []networkingv1.NetworkPolicyPort{{Port: &p53, Protocol: tcp}, {Port: &p53, Protocol: udp}}),
+		mk("empty-ports", nil),
+		mk("protocol-only", []networkingv1.NetworkPolicyPort{{Protocol: udp}}),
+		mk("named", []networkingv1.NetworkPolicyPort{{Port: &named, Protocol: udp}}, cp...),
+		mk("sctp", []networkingv1.NetworkPolicyPort{{Port: &p3868, Protocol: sctp}}),
+	}, "")
+	if strings.Contains(got, "/tcp") {
+		t.Errorf("golden output must never contain /tcp:\n%s", got)
+	}
+	wantBytes, err := os.ReadFile("testdata/policy-edges-proto.golden.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(wantBytes) {
+		t.Errorf("golden mismatch\n got:\n%s\n want:\n%s", got, wantBytes)
 	}
 }
