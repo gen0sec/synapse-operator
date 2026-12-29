@@ -721,6 +721,7 @@ P udp
 - SCTP ports are skipped. A rule whose every port is skipped writes no `E` line, and its workloads stay governed.
 - `P udp` is always present. It says the list covers UDP.
 - Release note: a TCP flow to a port that a policy opens only for UDP or SCTP is no longer declared. Earlier versions wrote such a port as TCP.
+- The agent MUST run Synapse 0.9.0 or later to read `/udp` ports and `P udp`. An older agent rejects those lines and counts them. It then gives UDP no verdict, and a TCP flow to a port that a policy opens only for UDP reads as undeclared.
 
 **The cluster id.** Several clusters in one workspace overwrite each other's data unless each has its own id. `--cluster-id` (or the `SYNAPSE_CLUSTER_ID` variable, which a given flag beats, an empty flag included) scopes the uploads of the producers. Empty is the shared path. An id with a control character is refused at start.
 
