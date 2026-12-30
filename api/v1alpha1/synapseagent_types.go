@@ -157,6 +157,11 @@ type SynapseAgentSpec struct {
 	// +optional
 	Platform *AgentPlatformSpec `json:"platform,omitempty"`
 
+	// Telemetry configures what the agent exports about itself.
+	//
+	// +optional
+	Telemetry *AgentTelemetrySpec `json:"telemetry,omitempty"`
+
 	// Capture configures the packet capture.
 	//
 	// +optional
@@ -188,6 +193,62 @@ type SynapseAgentSpec struct {
 	Config *runtime.RawExtension `json:"config,omitempty"`
 
 	TagSelectors `json:",inline"`
+}
+
+// AgentTelemetrySpec configures what the agent exports about itself.
+type AgentTelemetrySpec struct {
+	// OTLP sets where the agent sends its telemetry. While it is set the
+	// operator owns telemetry.otlp, and spec.config may not set it.
+	//
+	// +optional
+	OTLP *AgentOTLPSpec `json:"otlp,omitempty"`
+}
+
+// AgentOTLPSpec is the OTLP exporter of the agent.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.headers) || has(self.endpoint)",message="headers needs endpoint"
+// +kubebuilder:validation:XValidation:rule="!has(self.headers) || self.headers.all(h, self.headers.exists_one(o, o.name.lowerAscii() == h.name.lowerAscii()))",message="header names must be unique, whatever their case"
+type AgentOTLPSpec struct {
+	// Endpoint is the base URL of the collector.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	Endpoint string `json:"endpoint,omitempty"`
+
+	// Headers are sent with every export request.
+	//
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	Headers []OTLPHeader `json:"headers,omitempty"`
+}
+
+// OTLPHeader is one header of an export request.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.value) != has(self.valueFrom)",message="exactly one of value and valueFrom must be set"
+type OTLPHeader struct {
+	// Name is the header name.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Name string `json:"name"`
+
+	// Value is the header value, as written.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	Value string `json:"value,omitempty"`
+
+	// ValueFrom takes the header value from elsewhere.
+	//
+	// +optional
+	ValueFrom *OTLPHeaderSource `json:"valueFrom,omitempty"`
+}
+
+// OTLPHeaderSource is where a header value comes from.
+type OTLPHeaderSource struct {
+	// SecretKeyRef names a Secret key, in the agent's namespace, that holds
+	// the whole header value.
+	SecretKeyRef SecretKeyReference `json:"secretKeyRef"`
 }
 
 // AgentPlatformSpec connects the agent to the Gen0Sec platform.
@@ -454,6 +515,8 @@ type EveLogSpec struct {
 }
 
 // AgentIDSSpec configures the intrusion detection of the agent.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.egress) || !self.egress || !has(self.enabled) || self.enabled",message="egress needs the IDS on: enabled must not be false"
 type AgentIDSSpec struct {
 	// Enabled turns the intrusion detection on or off. Empty means true.
 	//
@@ -465,6 +528,15 @@ type AgentIDSSpec struct {
 	//
 	// +optional
 	EnforceBlock *bool `json:"enforceBlock,omitempty"`
+
+	// Egress turns on the detection on traffic that leaves the node. The IDS
+	// must be on. It needs a Synapse image built with the egress-ids feature.
+	// The published image is not, so on that image this does nothing, and
+	// Synapse does not report it. Synapse also ignores it when spec.config
+	// sets network.interfaces; the EgressIDSApplied condition says so.
+	//
+	// +optional
+	Egress bool `json:"egress,omitempty"`
 
 	// HomeNet lists the CIDRs that count as the protected network. Empty
 	// means the operator computes it from the cluster.

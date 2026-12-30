@@ -90,6 +90,15 @@ func buildAgentServiceAccount(a *synapsev1alpha1.SynapseAgent) *corev1.ServiceAc
 	}
 }
 
+// egressIDSEnv is what spec.ids.egress adds to the environment. Synapse reads
+// only whether the variable is set, so it is absent when the switch is off.
+func egressIDSEnv(a *synapsev1alpha1.SynapseAgent) []corev1.EnvVar {
+	if a.Spec.IDS == nil || !a.Spec.IDS.Egress {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: "SYNAPSE_EGRESS_IDS", Value: "1"}}
+}
+
 // buildAgentDaemonSet builds the DaemonSet that runs the agent on every
 // selected node. restartHash is the RestartHash of the rendered config.
 //
@@ -104,7 +113,8 @@ func buildAgentDaemonSet(a *synapsev1alpha1.SynapseAgent, restartHash string) *a
 		Image: spec.Image,
 		Args:  []string{"--config", path.Join(agentConfigDir, agentConfigKey)},
 		// Synapse reads un-prefixed environment variables as overrides of
-		// the config file, so nothing else belongs here.
+		// the config file, so only SYNAPSE_ ones that the spec asks for are
+		// added.
 		Env: []corev1.EnvVar{
 			{Name: "SYNAPSE_LOG_FORMAT", Value: "json"},
 			{Name: "SYNAPSE_NODE_IP", ValueFrom: &corev1.EnvVarSource{
@@ -128,6 +138,8 @@ func buildAgentDaemonSet(a *synapsev1alpha1.SynapseAgent, restartHash string) *a
 			{Name: "data", MountPath: agentDataDir},
 		},
 	}
+
+	container.Env = append(container.Env, egressIDSEnv(a)...)
 
 	hostPath := func(name, p string) corev1.Volume {
 		return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{

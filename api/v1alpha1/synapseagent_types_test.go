@@ -52,6 +52,11 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 		mutate func(*v1alpha1.SynapseAgent)
 		want   string // substring of the API server's message
 	}{
+		{"egress IDS with the IDS off",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.IDS = &v1alpha1.AgentIDSSpec{Enabled: ptr.To(false), Egress: true}
+			},
+			"egress needs the IDS on"},
 		{"no image",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Image = "" },
 			"spec.image"},
@@ -418,11 +423,87 @@ func manyTags(n int) []string {
 	return out
 }
 
+func otlpSecretHeader(name string) v1alpha1.OTLPHeader {
+	return v1alpha1.OTLPHeader{Name: name, ValueFrom: &v1alpha1.OTLPHeaderSource{
+		SecretKeyRef: v1alpha1.SecretKeyReference{Name: "otlp", Key: "authorization"},
+	}}
+}
+
+func withOTLP(endpoint string, headers ...v1alpha1.OTLPHeader) func(*v1alpha1.SynapseAgent) {
+	return func(a *v1alpha1.SynapseAgent) {
+		a.Spec.Telemetry = &v1alpha1.AgentTelemetrySpec{OTLP: &v1alpha1.AgentOTLPSpec{Endpoint: endpoint, Headers: headers}}
+	}
+}
+
+func TestSynapseAgent_AcceptsOTLPHeaders(t *testing.T) {
+	a := validAgent()
+	withOTLP("https://collector.example.test",
+		v1alpha1.OTLPHeader{Name: "x-tenant", Value: "blue"},
+		otlpSecretHeader("authorization"))(a)
+	mustCreateAgent(t, a)
+
+	bare := validAgent()
+	withOTLP("https://collector.example.test")(bare)
+	mustCreateAgent(t, bare)
+}
+
+func TestSynapseAgent_RejectsOTLPHeaders(t *testing.T) {
+	const url = "https://collector.example.test"
+	both := otlpSecretHeader("authorization")
+	both.Value = "Bearer x"
+	cases := map[string]struct {
+		mutate func(*v1alpha1.SynapseAgent)
+		want   string
+	}{
+		"value and valueFrom": {withOTLP(url, both), "exactly one of value and valueFrom"},
+		"neither value nor valueFrom": {withOTLP(url, v1alpha1.OTLPHeader{Name: "authorization"}),
+			"exactly one of value and valueFrom"},
+		"a name used twice": {withOTLP(url, otlpSecretHeader("authorization"),
+			v1alpha1.OTLPHeader{Name: "authorization", Value: "x"}), "header names must be unique"},
+		"a name used twice in another case": {withOTLP(url, otlpSecretHeader("authorization"),
+			v1alpha1.OTLPHeader{Name: "Authorization", Value: "x"}), "header names must be unique"},
+		"headers without an endpoint": {withOTLP("", otlpSecretHeader("authorization")),
+			"headers needs endpoint"},
+		"an empty name": {withOTLP(url, v1alpha1.OTLPHeader{Value: "x"}), "spec.telemetry.otlp.headers[0].name"},
+		"a secretKeyRef without a key": {withOTLP(url, v1alpha1.OTLPHeader{Name: "a", ValueFrom: &v1alpha1.OTLPHeaderSource{
+			SecretKeyRef: v1alpha1.SecretKeyReference{Name: "otlp"}}}), "secretKeyRef.key"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := validAgent()
+			c.mutate(a)
+			err := k8s.Create(context.Background(), a)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), a)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want Invalid with %q", err, c.want)
+			}
+		})
+	}
+}
+
 func TestSynapseAgent_AcceptsTags(t *testing.T) {
 	a := validAgent()
 	a.Spec.Tags = append(manyTags(63), "web-*")
 	a.Spec.ExcludeTags = []string{"a", "x_y-9", "prefix-*", strings.Repeat("a", 64), strings.Repeat("b", 64) + "*"}
 	mustCreateAgent(t, a)
+}
+
+func TestSynapseAgent_AcceptsEgressIDS(t *testing.T) {
+	cases := map[string]v1alpha1.AgentIDSSpec{
+		"egress with the IDS on by default": {Egress: true},
+		"egress with the IDS on":            {Enabled: ptr.To(true), Egress: true},
+		"no egress with the IDS off":        {Enabled: ptr.To(false)},
+	}
+	for name, ids := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := validAgent()
+			a.Spec.IDS = &ids
+			mustCreateAgent(t, a)
+		})
+	}
 }
 
 // The Go type always sends enabled, so a missing one needs raw JSON.

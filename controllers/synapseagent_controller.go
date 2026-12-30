@@ -41,6 +41,9 @@ const (
 	ConditionEastWestObserved = "EastWestObserved"
 	ReasonObserving           = "Observing"
 	ReasonNothingObserved     = "NothingObserved"
+
+	ConditionEgressIDSApplied  = "EgressIDSApplied"
+	ReasonNetworkInterfacesSet = "NetworkInterfacesSet"
 )
 
 // agentFieldOwner is the field manager the agent's objects are applied as. It
@@ -106,8 +109,12 @@ type agentOutcome struct {
 	// rules as clusterID.
 	eastWest      *metav1.Condition
 	eastWestKnown bool
-	configHash    string
-	requeue       time.Duration
+	// egressIDS is the advisory EgressIDSApplied condition, with the same
+	// rule.
+	egressIDS      *metav1.Condition
+	egressIDSKnown bool
+	configHash     string
+	requeue        time.Duration
 	// recordCheck says that configCheck, which may be nil, replaces
 	// status.configCheck.
 	recordCheck bool
@@ -171,6 +178,15 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
+	headerSecrets, reason, message, err := resolveOTLPHeaders(ctx, r.Client, agent.Namespace, &agent.Spec)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
 	var ruleSources []synapsev1alpha1.AgentIDSRuleSource
 	if agent.Spec.IDS != nil {
 		ruleSources = agent.Spec.IDS.Rules
@@ -207,7 +223,7 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
-	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules), SnippetFiles: agentRuleFileNames(snippets)})
+	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules), SnippetFiles: agentRuleFileNames(snippets), OTLPSecrets: headerSecrets})
 	if err != nil {
 		o.invalid(ReasonInvalidConfig, err.Error())
 		return o, nil
@@ -221,6 +237,7 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 
 	o.clusterID, o.clusterKnown = clusterIDCondition(agent, r.ClusterID), true
 	o.eastWest, o.eastWestKnown = eastWestCondition(agent, cfg.YAML), true
+	o.egressIDS, o.egressIDSKnown = egressIDSCondition(agent, cfg.YAML), true
 
 	objects := []client.Object{
 		buildAgentConfigSecret(agent, cfg.YAML, append(slices.Clone(rules), snippets...)...),
@@ -241,7 +258,8 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 	}
 	// The check comes last before the first write, so that a refused or
 	// pending config leaves the Secret and the DaemonSet as they are.
-	if held, err := r.checkConfig(ctx, agent, o, cfg.RestartHash, apiKey, objects[0].(*corev1.Secret).Data); err != nil {
+	if held, err := r.checkConfig(ctx, agent, o, cfg.RestartHash, apiKey,
+		otlpRedactions(&agent.Spec, headerSecrets), objects[0].(*corev1.Secret).Data); err != nil {
 		return nil, err
 	} else if held {
 		return o, nil
@@ -284,12 +302,14 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 // The key is the image and the RestartHash. A change Synapse reloads on its
 // own is not checked: it has no startup to refuse it, and the Secret is
 // written in place as before.
-func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapsev1alpha1.SynapseAgent, o *agentOutcome, restartHash, apiKey string, data map[string][]byte) (bool, error) {
+func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapsev1alpha1.SynapseAgent, o *agentOutcome, restartHash, apiKey string, redact []string, data map[string][]byte) (bool, error) {
 	if r.Checker == nil {
 		return false, nil
 	}
 	policy := checkPolicy(agent.Spec.ConfigCheck)
-	d, err := decideCheck(ctx, r.Checker, agentCheckInput(agent, restartHash, apiKey, policy, data), agent.Status.ConfigCheck,
+	in := agentCheckInput(agent, restartHash, apiKey, policy, data)
+	in.Redact = redact
+	d, err := decideCheck(ctx, r.Checker, in, agent.Status.ConfigCheck,
 		meta.FindStatusCondition(agent.Status.Conditions, ConditionConfigValid))
 	if err != nil {
 		return false, err
@@ -358,9 +378,15 @@ func agentCheckInput(a *synapsev1alpha1.SynapseAgent, restartHash, apiKey string
 			unmirrored = append(unmirrored, v.Name)
 		}
 	}
+	configHash := restartHash + "/" + agentMountsHash(volumes, mounts, unmirrored)
+	extraEnv := egressIDSEnv(a)
+	// Added only when set, so that the other agents keep their verdict.
+	for _, v := range extraEnv {
+		configHash += "/" + v.Name
+	}
 	return checkInput{
 		Owner: a, Kind: "SynapseAgent", Image: a.Spec.Image, APIKey: apiKey, Policy: policy,
-		ConfigHash: restartHash + "/" + agentMountsHash(volumes, mounts, unmirrored), Generation: a.Generation,
+		ConfigHash: configHash, ExtraEnv: extraEnv, Generation: a.Generation,
 		RunAsRoot:        true,
 		Unmirrored:       unmirrored,
 		ImagePullSecrets: a.Spec.ImagePullSecrets, NodeSelector: agentNodeSelector(&a.Spec),
@@ -501,6 +527,15 @@ func (r *SynapseAgentReconciler) writeStatus(ctx context.Context, agent *synapse
 			meta.RemoveStatusCondition(&status.Conditions, ConditionEastWestObserved)
 		}
 	}
+	if o.egressIDSKnown {
+		if o.egressIDS != nil {
+			c := *o.egressIDS
+			c.ObservedGeneration = agent.Generation
+			meta.SetStatusCondition(&status.Conditions, c)
+		} else {
+			meta.RemoveStatusCondition(&status.Conditions, ConditionEgressIDSApplied)
+		}
+	}
 
 	// The running pods are reported whatever the outcome: an invalid spec
 	// does not stop what is already there.
@@ -555,6 +590,29 @@ func eastWestObservation(tree map[string]any, hostNetwork bool) (bool, string) {
 		}
 	}
 	return false, "capture.observe_interfaces is empty, so the observer attaches nowhere (observe_pod_veths needs it too); set spec.capture.cni or spec.capture.observeInterfaces"
+}
+
+// egressIDSCondition says that spec.ids.egress is ignored, which Synapse does
+// when network.interfaces is set. It is nil otherwise: nothing here can tell
+// whether the image has the egress IDS, so there is no True.
+func egressIDSCondition(agent *synapsev1alpha1.SynapseAgent, renderedYAML []byte) *metav1.Condition {
+	if egressIDSEnv(agent) == nil {
+		return nil
+	}
+	var tree struct {
+		Network struct {
+			Interfaces any `json:"interfaces"`
+		} `json:"network"`
+	}
+	if err := yaml.Unmarshal(renderedYAML, &tree); err != nil || tree.Network.Interfaces == nil {
+		return nil
+	}
+	return &metav1.Condition{
+		Type: ConditionEgressIDSApplied, Status: metav1.ConditionFalse, Reason: ReasonNetworkInterfacesSet,
+		Message: "Synapse ignores spec.ids.egress because spec.config sets network.interfaces; " +
+			"ids_egress on an interface needs a Synapse image with the egress-ids feature, " +
+			"other images refuse to start with it",
+	}
 }
 
 // eastWestCondition is the advisory EastWestObserved condition, computed from

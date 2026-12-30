@@ -548,10 +548,11 @@ Where the `SynapseProxy` controller is installed too, `config/proxy-controller` 
   - `spec.hostNetwork` unset is `true`.
   - `spec.hostPID` unset is `true`.
   - `spec.ids.enabled` unset is `true`. Synapse's own default is `false`.
+  - `spec.ids.egress` unset is `false`.
   - `spec.updateStrategy` unset is a rolling update with `maxUnavailable: 1`, one node at a time.
   - `spec.nodeSelector` always gets `kubernetes.io/os: linux`. A selector that says another value is refused.
 - **`spec.hostNetwork: false` takes the agent off the node's network.** The pod gets its own network namespace and no bpffs of the node. With `network.iface: auto` the agent picks the pod's own interface. It inspects and protects only the traffic of that pod. Synapse's XDP dispatcher always pins under `/sys/fs/bpf/hillock/xdp`, so without a bpffs XDP never attaches. Capture uses AF_PACKET and the firewall uses nftables or iptables. IDS hot changes, HOME_NET changes from node churn included, take effect only at the next restart. Switching an existing agent leaves the XDP link, tc programs and pinned maps of the earlier pod on the node. To clear them, wait until the switch has rolled that node (its pod runs with `hostNetwork: false`), then drain the node and reboot it. Before that, kubelet restarts the old pod after the reboot and it pins again. The bpffs lives in memory, and XDP and tc attachments do not survive a reboot. `synapse --force-stop`, run once the node has rolled, is an alternative only on a node where no CNI uses tc or XDP. It sweeps the whole node. It detaches every XDP program and removes every clsact qdisc, with all its tc filters, on every interface, the CNI's included. It removes all Synapse and hillock pins. It stops every Synapse process on the node, proxies included (SIGTERM, then SIGKILL after 10 s if one is still alive). Run it in the node's network and PID namespaces with the node's `/sys/fs/bpf`: a node shell, or a privileged pod with `hostNetwork`, `hostPID` and a `/sys/fs/bpf` hostPath. HOME_NET is still computed cluster-wide.
-- **`spec.config` takes the Synapse settings that have no field,** in the shape of Synapse's own configuration file. A key the operator owns is refused and reported in the `ConfigValid` condition. It is never silently overridden. An invalid configuration changes nothing that is running. The owned keys are `mode`, `daemon.enabled`, `proxy.enabled`, `proxy` and its alias `pingora`, `arxignis` (use `platform`), `firewall.ids` (use the top-level `ids`), `logging.level`, `logging.redact_query_params` (use `spec.logging.redactQueryParams`), `logging.access_log.sample_rate` and `logging.access_log.always_keep_errors` (use `spec.logging.accessLog`), `proxy.tls_handshake_timeout_ms` (use `spec.tlsHandshakeTimeoutMs`), `logging.eve_log` (use `spec.logging.eve`), `platform.api_key`, `platform.identity.enabled`, `platform.identity.cluster`, `network.ifaces`, `ids.enabled`, `ids.enforce_block`, `ids.address_vars.HOME_NET`, `tags` (use `spec.tags`) and `exclude_tags` (use `spec.excludeTags`). Other keys under these sections, such as `ids.address_vars.CUSTOM`, are allowed. `platform.policy_edges.enabled` is refused only when `spec.platform.policyEdges.enabled` is also set. That field needs `spec.platform.identity.enabled: true` when set to true. A raw `platform.policy_edges` block with no `enabled` keeps Synapse's default, which is on; set `spec.platform.policyEdges.enabled: false` to turn it off.
+- **`spec.config` takes the Synapse settings that have no field,** in the shape of Synapse's own configuration file. A key the operator owns is refused and reported in the `ConfigValid` condition. It is never silently overridden. An invalid configuration changes nothing that is running. The owned keys are `mode`, `daemon.enabled`, `proxy.enabled`, `proxy` and its alias `pingora`, `arxignis` (use `platform`), `firewall.ids` (use the top-level `ids`), `logging.level`, `logging.redact_query_params` (use `spec.logging.redactQueryParams`), `logging.access_log.sample_rate` and `logging.access_log.always_keep_errors` (use `spec.logging.accessLog`), `proxy.tls_handshake_timeout_ms` (use `spec.tlsHandshakeTimeoutMs`), `logging.eve_log` (use `spec.logging.eve`), `platform.api_key`, `platform.identity.enabled`, `platform.identity.cluster`, `network.ifaces`, `ids.enabled`, `ids.enforce_block`, `ids.address_vars.HOME_NET`, `tags` (use `spec.tags`) and `exclude_tags` (use `spec.excludeTags`). `telemetry.otlp` is refused only when `spec.telemetry.otlp` is also set. Other keys under these sections, such as `ids.address_vars.CUSTOM`, are allowed. `platform.policy_edges.enabled` is refused only when `spec.platform.policyEdges.enabled` is also set. That field needs `spec.platform.identity.enabled: true` when set to true. A raw `platform.policy_edges` block with no `enabled` keeps Synapse's default, which is on; set `spec.platform.policyEdges.enabled: false` to turn it off.
 - **`network.ip_version` has no field.** Synapse does not act on it. It MAY be set in `spec.config`.
 - **`spec.capture.interfaces` writes `network.ifaces`.** Synapse ignores `network.iface` beside it, so a raw `network.iface` in `spec.config` is refused when interfaces are set.
 - **`spec.capture.cni` fills in the east-west observer.** `cilium` writes `capture.observe_interfaces: [cilium_vxlan]`, `capture.observe_egress_interfaces: [auto]` and `capture.observe_mode: tcx`. `cilium` fits Cilium's default VXLAN tunnel mode only. With native routing or Geneve (`cilium_geneve`), set `spec.capture.observeInterfaces`. `bridge` writes `[cni0]`, `[auto]`, `tcx` and `capture.observe_pod_veths: true`. `none`, or empty, writes nothing. `spec.capture.observeInterfaces`, `observeEgressInterfaces`, `observeMode` and `observePodVeths` each replace the preset's value for their key. A raw `capture.observe_*` key in `spec.config` is refused only when the preset or a typed field also writes it. The tcx observer needs Linux 6.6 or newer and a non-empty `observe_interfaces`, even with `observe_pod_veths`. The `af_packet` backend taps only the first `observe_interfaces` entry. It ignores `observe_egress_interfaces` and `observe_pod_veths`. Only `tcx` uses them.
@@ -559,6 +560,7 @@ Where the `SynapseProxy` controller is installed too, `config/proxy-controller` 
 - **CONTROL_PLANE_NET.** The operator also fills `ids.address_vars.CONTROL_PLANE_NET` in a config ConfigMap labelled `synapse.gen0sec.com/resolve-netvars: "true"`. The list holds the ClusterIP of `default/kubernetes`, the addresses of its EndpointSlices and the InternalIPs of the nodes labelled `node-role.kubernetes.io/control-plane`. With no such Service the variable is left out. Two annotations on that ConfigMap govern both HOME_NET and CONTROL_PLANE_NET:
   - `synapse.gen0sec.com/home-net` and `synapse.gen0sec.com/control-plane-net` pin the variable to the annotation's value verbatim.
   - `synapse.gen0sec.com/netvars-managed` and `synapse.gen0sec.com/control-plane-net-managed` record that the operator wrote the current value (`auto`). While the marker is `auto`, the operator re-derives the variable and overwrites an edit made to it in `config.yaml`. A non-empty value with no `auto` marker is taken as your pin and kept. To pin the current value of CONTROL_PLANE_NET, remove its `-managed` annotation by hand, or use the override annotation.
+- **Egress IDS.** `spec.ids.egress: true` turns on the detection on traffic that leaves the node. The IDS MUST be on: the API server refuses `egress` with `spec.ids.enabled: false`. The operator sets `SYNAPSE_EGRESS_IDS=1` on the agent and on its configuration check. A change rolls the DaemonSet. It needs a Synapse image built with the `egress-ids` feature. **The published image is not, so on that image the switch does nothing,** and Synapse 0.8.11 does not report it. When `spec.config` sets `network.interfaces`, Synapse ignores the variable and the `EgressIDSApplied` condition says so; the interfaces' `ids_egress` feature decides there. Set `ids_egress` only with a Synapse image built with the `egress-ids` feature: other images refuse to start with it.
 - **A typed `spec.ids.homeNet` replaces the computed list.** HOME_NET also feeds Synapse's never-ban guard. A short list can let `enforceBlock` ban the cluster's own nodes or a load balancer IP. The list SHOULD cover the nodes, the pods and the load balancers.
 - **Rule tags.** `spec.tags` and `spec.excludeTags` render Synapse's top-level `tags` and `exclude_tags`. The agent then loads only the platform rules whose tags match; an untagged rule always loads. A selector is 1 to 64 characters of `a-z`, `0-9`, `_` and `-`, and MAY end in `*` to match a prefix (`web-*`). Each list holds up to 64 selectors. An empty list means no filter. A selector that is well formed but matches no tag is accepted, and the agent then loads only the untagged rules: a typo silently drops every tagged rule. Check the rule match counts Synapse reports after a change. An exclude never removes an untagged rule. They need Synapse 0.8.10 or newer; the operator does not check the image version. A change rolls the DaemonSet.
 - **With `--namespace`, only that namespace is seen.** An agent elsewhere is not run, and nothing reports it. The agent controller caches Secrets whole and ConfigMaps as metadata only. It reads a rule ConfigMap from the API server at each reconcile. The computed HOME_NET counts only the LoadBalancer Services of that namespace.
@@ -576,7 +578,7 @@ Before a configuration that restarts the pods reaches the agent's Secret and Dae
 - **The check pod runs as root with no capabilities,** like the agent reads its files: a `*_file` secret that only root can read is then read as it is by the agent. The root filesystem is read-only and privilege escalation is off. In a namespace whose Pod Security level is `restricted`, the pod is refused admission, so the check gets no verdict and does not run. `IfPossible` applies the configuration with the `CheckConfigNotRun` warning while `Required` holds it.
 - **What it mounts.** It mounts your `spec.volumes` that are ConfigMaps or Secrets, and the `configMap`, `secret` and `downwardAPI` sources of projected ones, read-only, at the paths of `spec.volumeMounts`. A projected `serviceAccountToken`, `clusterTrustBundle` or `podCertificate` is left out, so the check never holds an identity the agent's pods have.
 - **A volume it cannot mirror is not a verdict.** A volume of another kind that a mount uses (an `emptyDir`, a persistent volume, a CSI volume, a `hostPath`), or a projected volume that lost a source, is missing from the check. When Synapse refuses the configuration with such a volume mounted, the refusal may come from it: the result is `NotRun`. `IfPossible` applies the configuration with a `CheckConfigNotRun` warning that names the volumes, and `Required` holds it and tries again. A pass is a pass.
-- **Hot IDS changes are not checked,** while the configuration is accepted. The check is keyed by the image, the restart hash, and the mirrored volumes and mounts, so a change to HOME_NET or the rules runs no Job and the Secret is written in place. A change to a volume or a mount is a new key, and is checked before the DaemonSet rolls. While a check is refused, hot changes are held with it.
+- **Hot IDS changes are not checked,** while the configuration is accepted. The check is keyed by the image, the restart hash, the mirrored volumes and mounts, and `spec.ids.egress`, so a change to HOME_NET or the rules runs no Job and the Secret is written in place. A change to a volume or a mount is a new key, and is checked before the DaemonSet rolls. While a check is refused, hot changes are held with it.
 - **A refusal is checked again when the spec changes.** `status.configCheck.generation` is the `metadata.generation` it was reached at. A later generation runs the check once more against the candidate and what the volumes hold now, so that fixing a Secret or ConfigMap the check mounts, together with any spec edit, ends the hold.
 - **An image bump is checked against the configuration that is running.**
 - **The Job mounts the same configuration as the workload, API key included.** The candidate configuration is a Secret owned by the Job, which its time to live removes. Anyone who may read Secrets in the namespace may read it until then.
@@ -633,6 +635,46 @@ spec:
 - **The ConfigMap is trusted code.** Whoever can edit it runs Lua in the privileged, host-network agent on every selected node. Give it the same RBAC as the SynapseAgent itself, and use a dedicated ConfigMap in a namespace only agent admins can write. Synapse's sandbox bounds a buggy script, not a hostile one.
 - **The files pass Synapse's vetting.** A mounted Secret file is owned by root and is not world-writable.
 - **Two `axon.ctx` fields can be nil since Synapse 0.8.10.** `axon.ctx.direction` is `client_to_server` for a SYN, a ClientHello or an HTTP request, `server_to_client` for a SYN-ACK or a ServerHello, and nil for any other frame. `axon.ctx.ja4` and `axon.ctx.ja4t` are nil for a connection whose fingerprint is only borrowed from another connection of the same address. Check for nil before you compare the value or use it as a string. A string operation on nil raises, and the snippet then gives no verdict.
+
+### OTLP export
+
+`spec.telemetry.otlp` sets where the agent sends its telemetry, and the headers it sends. A header takes its value from `value` or from a Secret, never both. Use a Secret for a credential:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: otlp-auth
+  namespace: synapse-agents
+stringData:
+  authorization: Bearer <token>
+---
+apiVersion: synapse.gen0sec.com/v1alpha1
+kind: SynapseAgent
+metadata:
+  name: node-agent
+  namespace: synapse-agents
+spec:
+  image: ghcr.io/gen0sec/synapse:<version>
+  telemetry:
+    otlp:
+      endpoint: https://collector.example.com
+      headers:
+        - name: Authorization
+          valueFrom:
+            secretKeyRef:
+              name: otlp-auth
+              key: authorization
+        - name: x-tenant
+          value: blue
+```
+
+- The Secret key holds the whole header value, `Bearer ` included. It MUST be in the agent's namespace. Surrounding whitespace is trimmed.
+- The operator writes the value into the Secret `<name>-config`. Whoever may read that Secret can read it.
+- A missing Secret or key is reported in the `ConfigValid` condition. Nothing that is running changes.
+- A change to the Secret rolls the DaemonSet.
+- `headers` needs `endpoint`. A name MUST NOT appear twice, whatever its case. There are at most 16 headers.
+- While `spec.telemetry.otlp` is set, `spec.config` MUST NOT set `telemetry.otlp`. Other `telemetry` keys stay yours.
 
 ### EVE log
 
@@ -704,6 +746,17 @@ East-west visibility shows which workload talks to which inside the cluster. Two
 - **Both read the API key from `SYNAPSE_API_KEY`.** The key MUST hold the `identity:write` scope. The agent's key, `spec.platform.apiKeySecretRef`, MUST hold `identity:read`.
 - **A producer without a key starts, logs once and stays idle.** It reads the key at start, so creating the Secret later changes nothing until the producers restart: `kubectl -n synapse-os rollout restart deployment/synapse-operator-producers`.
 - **`--download-api-url`** is the base URL they upload to. It defaults to `https://api.gen0sec.com/v1`, the same URL the agent downloads from. If you change it, the agent MUST download from the same place: set `platform.identity.url` and `platform.policy_edges.url` in `spec.config`.
+
+**RBAC.** `config/rbac-producers.yaml` grants what the producers read. A producer needs `list` and `watch` on:
+
+| Producer | Resources |
+|---|---|
+| `--identity-producer` | `pods`, `services`, `ingresses`, `serviceaccounts`, `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` |
+| `--edge-producer` | `pods`, `namespaces`, `networkpolicies` |
+
+- The grants MUST be cluster-wide. With `--namespace`, the namespaced resources MAY be granted in that namespace only.
+- From operator 0.3.0 the identity producer reads `serviceaccounts`, `roles`, `rolebindings`, `clusterroles` and `clusterrolebindings`. A Helm install MUST use the helm-charts `synapse-operator` chart 3.0.0 or later (or `synapse-stack` 0.15.0 or later). Enable `identityProducer` / `edgeProducer` in its values.
+- With an API key set, a missing grant stops the operator at startup. The error `producers cannot run` names the ServiceAccount and every missing `verb group/resource`. Grant them, and the pod starts on its next restart.
 
 **The declared-edge format.** `--edge-producer` writes one line per declared edge and per governed workload:
 
@@ -808,6 +861,7 @@ spec:
 | `Ready` | The DaemonSet runs the spec as it is written |
 | `ClusterIDMatches` | Advisory. Present only with `spec.platform.identity.enabled: true`, and only when a cluster id is in play. `True` with `Matches` (`spec.platform.identity.cluster` equals the operator's id) or `FromOperator` (the agent takes the operator's id). `False` with `Mismatch`: the two differ, or the agent sets an id and the operator has none, so the producers upload to another path than the agent reads. Never touches `Ready` |
 | `EastWestObserved` | Advisory. Present only with `spec.platform.identity.enabled: true`. `True` with `Observing`: the rendered configuration names a non-blank `capture.observe_interfaces` entry. `False` with `NothingObserved`: `spec.hostNetwork` is `false`, `capture.enabled` is `false`, or `observe_interfaces` is empty. The message says what to change. It reads the rendered configuration, not the node. Never touches `Ready` |
+| `EgressIDSApplied` | Advisory. Present only when `spec.ids.egress` is `true` and the rendered configuration sets `network.interfaces`. `False` with `NetworkInterfacesSet`: Synapse ignores `spec.ids.egress`. It is never `True`, because the operator cannot tell whether the image has egress IDS. Never touches `Ready` |
 
 Reasons of `Ready`:
 

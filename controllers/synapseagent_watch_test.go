@@ -278,6 +278,28 @@ func TestAgent_FollowsItsInputs(t *testing.T) {
 			return ""
 		})
 	}
+
+	// A header Secret that arrives late, then rotates. e has no other agent
+	// once this one is replaced.
+	change(t, e.k8s, a, func() {
+		a.Spec.Platform = nil
+		withOTLP(secretHeader("authorization", "otlp"))(&a.Spec)
+	})
+	eventually(t, "a missing header Secret is reported", func() string {
+		if err := e.k8s.Get(ctx, e.key(), a); err != nil {
+			return err.Error()
+		}
+		if c := meta.FindStatusCondition(a.Status.Conditions, ConditionConfigValid); c == nil || c.Reason != ReasonSecretNotFound {
+			return fmt.Sprintf("ConfigValid is %+v", c)
+		}
+		return ""
+	})
+	e.otlpToken("Bearer t-1")
+	configHas("the header Secret's arrival renders the config", "Bearer t-1")
+	var token corev1.Secret
+	e.get("otlp", &token)
+	change(t, e.k8s, &token, func() { token.Data["authorization"] = []byte("Bearer t-2") })
+	configHas("a rotated token reaches the config", "Bearer t-2")
 }
 
 func TestTakesHomeNetFromCluster(t *testing.T) {

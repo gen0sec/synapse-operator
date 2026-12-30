@@ -429,18 +429,24 @@ func resolveAPIKey(ctx context.Context, c client.Reader, namespace string, ref *
 	if ref == nil {
 		return "", "", "", nil
 	}
+	return resolveSecretKey(ctx, c, namespace, ref, "spec.platform.apiKeySecretRef")
+}
+
+// resolveSecretKey reads the Secret key ref points at. A non-empty reason
+// means it cannot be resolved; the message names the field at path.
+func resolveSecretKey(ctx context.Context, c client.Reader, namespace string, ref *synapsev1alpha1.SecretKeyReference, path string) (value, reason, message string, err error) {
 	var secret corev1.Secret
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", ReasonSecretNotFound, fmt.Sprintf("spec.platform.apiKeySecretRef: Secret %q not found", ref.Name), nil
+			return "", ReasonSecretNotFound, fmt.Sprintf("%s: Secret %q not found", path, ref.Name), nil
 		}
 		return "", "", "", err
 	}
-	value, ok := secret.Data[ref.Key]
-	if !ok || len(value) == 0 {
-		return "", ReasonSecretKeyNotFound, fmt.Sprintf("spec.platform.apiKeySecretRef: Secret %q has no key %q", ref.Name, ref.Key), nil
+	data, ok := secret.Data[ref.Key]
+	if !ok || len(data) == 0 {
+		return "", ReasonSecretKeyNotFound, fmt.Sprintf("%s: Secret %q has no key %q", path, ref.Name, ref.Key), nil
 	}
-	return string(value), "", "", nil
+	return string(data), "", "", nil
 }
 
 // missingRouteOutput names the first of the route controller's two objects
