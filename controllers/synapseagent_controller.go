@@ -598,7 +598,8 @@ func egressIDSCondition(agent *synapsev1alpha1.SynapseAgent, renderedYAML []byte
 	return &metav1.Condition{
 		Type: ConditionEgressIDSApplied, Status: metav1.ConditionFalse, Reason: ReasonNetworkInterfacesSet,
 		Message: "Synapse ignores spec.ids.egress because spec.config sets network.interfaces; " +
-			"give an interface the ids_egress feature there instead",
+			"ids_egress on an interface needs a Synapse image with the egress-ids feature, " +
+			"other images refuse to start with it",
 	}
 }
 

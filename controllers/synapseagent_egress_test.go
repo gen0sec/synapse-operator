@@ -54,6 +54,28 @@ func TestAgentDaemonSet_EgressIDSEnv(t *testing.T) {
 	}
 }
 
+// The hash keys the check verdict, so an agent without egress IDS keeps the
+// one it had.
+func TestAgentCheckInput_EgressIDSInConfigHash(t *testing.T) {
+	off := "rh/" + agentMountsHash(nil, nil, nil)
+	cases := map[string]struct {
+		spec func(*synapsev1alpha1.SynapseAgentSpec)
+		want string
+	}{
+		"no ids":     {func(*synapsev1alpha1.SynapseAgentSpec) {}, off},
+		"egress off": {egressIDS(false), off},
+		"egress on":  {egressIDS(true), off + "/SYNAPSE_EGRESS_IDS"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			in := agentCheckInput(nodeAgent(tc.spec), "rh", "", synapsev1alpha1.ConfigCheckPolicy(""), nil)
+			if in.ConfigHash != tc.want {
+				t.Errorf("ConfigHash = %q, want %q", in.ConfigHash, tc.want)
+			}
+		})
+	}
+}
+
 func TestAgent_EgressIDSReachesTheCheckAndRollsThePods(t *testing.T) {
 	e := newAgentEnv(t)
 	e.withChecker(time.Now)
@@ -124,6 +146,9 @@ func TestAgent_EgressIDSAppliedCondition(t *testing.T) {
 			c := wantAgentCondition(t, a, ConditionEgressIDSApplied, metav1.ConditionFalse, ReasonNetworkInterfacesSet)
 			if !strings.Contains(c.Message, "network.interfaces") || !strings.Contains(c.Message, "ids_egress") {
 				t.Errorf("message %q does not say what to change", c.Message)
+			}
+			if !strings.Contains(c.Message, "egress-ids") || !strings.Contains(c.Message, "refuse to start") {
+				t.Errorf("message %q does not say what ids_egress needs", c.Message)
 			}
 			wantAgentCondition(t, a, ConditionReady, metav1.ConditionFalse, ReasonRollingOut)
 		})
