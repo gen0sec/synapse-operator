@@ -552,7 +552,7 @@ Where the `SynapseProxy` controller is installed too, `config/proxy-controller` 
   - `spec.updateStrategy` unset is a rolling update with `maxUnavailable: 1`, one node at a time.
   - `spec.nodeSelector` always gets `kubernetes.io/os: linux`. A selector that says another value is refused.
 - **`spec.hostNetwork: false` takes the agent off the node's network.** The pod gets its own network namespace and no bpffs of the node. With `network.iface: auto` the agent picks the pod's own interface. It inspects and protects only the traffic of that pod. Synapse's XDP dispatcher always pins under `/sys/fs/bpf/hillock/xdp`, so without a bpffs XDP never attaches. Capture uses AF_PACKET and the firewall uses nftables or iptables. IDS hot changes, HOME_NET changes from node churn included, take effect only at the next restart. Switching an existing agent leaves the XDP link, tc programs and pinned maps of the earlier pod on the node. To clear them, wait until the switch has rolled that node (its pod runs with `hostNetwork: false`), then drain the node and reboot it. Before that, kubelet restarts the old pod after the reboot and it pins again. The bpffs lives in memory, and XDP and tc attachments do not survive a reboot. `synapse --force-stop`, run once the node has rolled, is an alternative only on a node where no CNI uses tc or XDP. It sweeps the whole node. It detaches every XDP program and removes every clsact qdisc, with all its tc filters, on every interface, the CNI's included. It removes all Synapse and hillock pins. It stops every Synapse process on the node, proxies included (SIGTERM, then SIGKILL after 10 s if one is still alive). Run it in the node's network and PID namespaces with the node's `/sys/fs/bpf`: a node shell, or a privileged pod with `hostNetwork`, `hostPID` and a `/sys/fs/bpf` hostPath. HOME_NET is still computed cluster-wide.
-- **`spec.config` takes the Synapse settings that have no field,** in the shape of Synapse's own configuration file. A key the operator owns is refused and reported in the `ConfigValid` condition. It is never silently overridden. An invalid configuration changes nothing that is running. The owned keys are `mode`, `daemon.enabled`, `proxy.enabled`, `proxy` and its alias `pingora`, `arxignis` (use `platform`), `firewall.ids` (use the top-level `ids`), `logging.level`, `logging.redact_query_params` (use `spec.logging.redactQueryParams`), `logging.access_log.sample_rate` and `logging.access_log.always_keep_errors` (use `spec.logging.accessLog`), `proxy.tls_handshake_timeout_ms` (use `spec.tlsHandshakeTimeoutMs`), `logging.eve_log` (use `spec.logging.eve`), `platform.api_key`, `platform.identity.enabled`, `platform.identity.cluster`, `network.ifaces`, `ids.enabled`, `ids.enforce_block`, `ids.address_vars.HOME_NET`, `tags` (use `spec.tags`) and `exclude_tags` (use `spec.excludeTags`). Other keys under these sections, such as `ids.address_vars.CUSTOM`, are allowed. `platform.policy_edges.enabled` is refused only when `spec.platform.policyEdges.enabled` is also set. That field needs `spec.platform.identity.enabled: true` when set to true. A raw `platform.policy_edges` block with no `enabled` keeps Synapse's default, which is on; set `spec.platform.policyEdges.enabled: false` to turn it off.
+- **`spec.config` takes the Synapse settings that have no field,** in the shape of Synapse's own configuration file. A key the operator owns is refused and reported in the `ConfigValid` condition. It is never silently overridden. An invalid configuration changes nothing that is running. The owned keys are `mode`, `daemon.enabled`, `proxy.enabled`, `proxy` and its alias `pingora`, `arxignis` (use `platform`), `firewall.ids` (use the top-level `ids`), `logging.level`, `logging.redact_query_params` (use `spec.logging.redactQueryParams`), `logging.access_log.sample_rate` and `logging.access_log.always_keep_errors` (use `spec.logging.accessLog`), `proxy.tls_handshake_timeout_ms` (use `spec.tlsHandshakeTimeoutMs`), `logging.eve_log` (use `spec.logging.eve`), `platform.api_key`, `platform.identity.enabled`, `platform.identity.cluster`, `network.ifaces`, `ids.enabled`, `ids.enforce_block`, `ids.address_vars.HOME_NET`, `tags` (use `spec.tags`) and `exclude_tags` (use `spec.excludeTags`). `telemetry.otlp` is refused only when `spec.telemetry.otlp` is also set. Other keys under these sections, such as `ids.address_vars.CUSTOM`, are allowed. `platform.policy_edges.enabled` is refused only when `spec.platform.policyEdges.enabled` is also set. That field needs `spec.platform.identity.enabled: true` when set to true. A raw `platform.policy_edges` block with no `enabled` keeps Synapse's default, which is on; set `spec.platform.policyEdges.enabled: false` to turn it off.
 - **`network.ip_version` has no field.** Synapse does not act on it. It MAY be set in `spec.config`.
 - **`spec.capture.interfaces` writes `network.ifaces`.** Synapse ignores `network.iface` beside it, so a raw `network.iface` in `spec.config` is refused when interfaces are set.
 - **`spec.capture.cni` fills in the east-west observer.** `cilium` writes `capture.observe_interfaces: [cilium_vxlan]`, `capture.observe_egress_interfaces: [auto]` and `capture.observe_mode: tcx`. `cilium` fits Cilium's default VXLAN tunnel mode only. With native routing or Geneve (`cilium_geneve`), set `spec.capture.observeInterfaces`. `bridge` writes `[cni0]`, `[auto]`, `tcx` and `capture.observe_pod_veths: true`. `none`, or empty, writes nothing. `spec.capture.observeInterfaces`, `observeEgressInterfaces`, `observeMode` and `observePodVeths` each replace the preset's value for their key. A raw `capture.observe_*` key in `spec.config` is refused only when the preset or a typed field also writes it. The tcx observer needs Linux 6.6 or newer and a non-empty `observe_interfaces`, even with `observe_pod_veths`. The `af_packet` backend taps only the first `observe_interfaces` entry. It ignores `observe_egress_interfaces` and `observe_pod_veths`. Only `tcx` uses them.
@@ -635,6 +635,46 @@ spec:
 - **The ConfigMap is trusted code.** Whoever can edit it runs Lua in the privileged, host-network agent on every selected node. Give it the same RBAC as the SynapseAgent itself, and use a dedicated ConfigMap in a namespace only agent admins can write. Synapse's sandbox bounds a buggy script, not a hostile one.
 - **The files pass Synapse's vetting.** A mounted Secret file is owned by root and is not world-writable.
 - **Two `axon.ctx` fields can be nil since Synapse 0.8.10.** `axon.ctx.direction` is `client_to_server` for a SYN, a ClientHello or an HTTP request, `server_to_client` for a SYN-ACK or a ServerHello, and nil for any other frame. `axon.ctx.ja4` and `axon.ctx.ja4t` are nil for a connection whose fingerprint is only borrowed from another connection of the same address. Check for nil before you compare the value or use it as a string. A string operation on nil raises, and the snippet then gives no verdict.
+
+### OTLP export
+
+`spec.telemetry.otlp` sets where the agent sends its telemetry, and the headers it sends. A header takes its value from `value` or from a Secret, never both. Use a Secret for a credential:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: otlp-auth
+  namespace: synapse-agents
+stringData:
+  authorization: Bearer <token>
+---
+apiVersion: synapse.gen0sec.com/v1alpha1
+kind: SynapseAgent
+metadata:
+  name: node-agent
+  namespace: synapse-agents
+spec:
+  image: ghcr.io/gen0sec/synapse:<version>
+  telemetry:
+    otlp:
+      endpoint: https://collector.example.com
+      headers:
+        - name: Authorization
+          valueFrom:
+            secretKeyRef:
+              name: otlp-auth
+              key: authorization
+        - name: x-tenant
+          value: blue
+```
+
+- The Secret key holds the whole header value, `Bearer ` included. It MUST be in the agent's namespace. Surrounding whitespace is trimmed.
+- The operator writes the value into the Secret `<name>-config`. Whoever may read that Secret can read it.
+- A missing Secret or key is reported in the `ConfigValid` condition. Nothing that is running changes.
+- A change to the Secret rolls the DaemonSet.
+- `headers` needs `endpoint`. A name MUST NOT appear twice, whatever its case. There are at most 16 headers.
+- While `spec.telemetry.otlp` is set, `spec.config` MUST NOT set `telemetry.otlp`. Other `telemetry` keys stay yours.
 
 ### EVE log
 
