@@ -369,6 +369,27 @@ func main() {
 		}
 	}
 
+	var producers []controllers.Producer
+	if identityProducer {
+		producers = append(producers, controllers.IdentityProducer)
+	}
+	if edgeProducer {
+		producers = append(producers, controllers.EdgeProducer)
+	}
+	// A producer without a key idles and reads nothing.
+	if len(producers) > 0 && strings.TrimSpace(os.Getenv("SYNAPSE_API_KEY")) != "" {
+		// Before the manager, for the reason above.
+		cl, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+		if err != nil {
+			setupLog.Error(err, "producers: client")
+			os.Exit(1)
+		}
+		if err := controllers.CheckProducersAccess(context.Background(), cl, setupLog, producers, watchedNamespace); err != nil {
+			setupLog.Error(err, "producers cannot run")
+			os.Exit(1)
+		}
+	}
+
 	// Both controllers run the configuration check as Jobs. A cache of Jobs
 	// the operator may not list stops the manager, so without the rule there
 	// is no cache and configurations go unchecked.

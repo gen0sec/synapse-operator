@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/go-logr/logr"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -147,4 +150,121 @@ func CheckJobAccess(ctx context.Context, c client.Client, namespace string) (str
 		}
 	}
 	return strings.Join(missing, ", "), nil
+}
+
+// Producer is one of the east-west producers.
+type Producer string
+
+const (
+	IdentityProducer Producer = "identity"
+	EdgeProducer     Producer = "edge"
+)
+
+// producersInstall is where what CheckProducersAccess finds missing comes from.
+const producersInstall = "config/rbac-producers.yaml, or with the helm-charts synapse-operator chart 3.1.0 or later " +
+	"with identityProducer / edgeProducer enabled"
+
+type producerResource struct {
+	group, resource string
+	clusterScoped   bool
+}
+
+// What each producer lists and watches. config/rbac-producers.yaml grants the
+// same.
+var producerResources = map[Producer][]producerResource{
+	IdentityProducer: {
+		{resource: "pods"},
+		{resource: "services"},
+		{group: "networking.k8s.io", resource: "ingresses"},
+		{resource: "serviceaccounts"},
+		{group: rbacv1.GroupName, resource: "roles"},
+		{group: rbacv1.GroupName, resource: "rolebindings"},
+		{group: rbacv1.GroupName, resource: "clusterroles", clusterScoped: true},
+		{group: rbacv1.GroupName, resource: "clusterrolebindings", clusterScoped: true},
+	},
+	EdgeProducer: {
+		{resource: "pods"},
+		{resource: "namespaces", clusterScoped: true},
+		{group: "networking.k8s.io", resource: "networkpolicies"},
+	},
+}
+
+// MissingAccess is a verb on a resource the operator is refused.
+type MissingAccess struct{ Verb, Group, Resource string }
+
+func (m MissingAccess) String() string {
+	if m.Group == "" {
+		return m.Verb + " " + m.Resource
+	}
+	return m.Verb + " " + m.Group + "/" + m.Resource
+}
+
+// CheckProducerAccess names what a producer lists and watches and the operator
+// may not. namespace is the one the operator is limited to, or empty. An error
+// means the question could not be asked, not that a grant is missing.
+func CheckProducerAccess(ctx context.Context, c client.Client, producer Producer, namespace string) ([]MissingAccess, error) {
+	var missing []MissingAccess
+	for _, res := range producerResources[producer] {
+		for _, verb := range []string{"list", "watch"} {
+			in := namespace
+			if res.clusterScoped {
+				in = ""
+			}
+			review := &authorizationv1.SelfSubjectAccessReview{
+				Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+					ResourceAttributes: &authorizationv1.ResourceAttributes{
+						Namespace: in, Group: res.group, Resource: res.resource, Verb: verb,
+					},
+				},
+			}
+			m := MissingAccess{verb, res.group, res.resource}
+			if err := c.Create(ctx, review); err != nil {
+				return nil, fmt.Errorf("whether the operator may %s: %w", m, err)
+			}
+			if !review.Status.Allowed {
+				missing = append(missing, m)
+			}
+		}
+	}
+	return missing, nil
+}
+
+// CheckProducersAccess says why the producers cannot run, or returns nil. It
+// is for use before there is a manager: a producer that may not list a kind
+// waits for its cache forever, uploads nothing and stays ready. A review that
+// fails is logged and proves nothing.
+func CheckProducersAccess(ctx context.Context, c client.Client, log logr.Logger, producers []Producer, namespace string) error {
+	var refused []string
+	for _, producer := range producers {
+		missing, err := CheckProducerAccess(ctx, c, producer, namespace)
+		if err != nil {
+			log.Error(err, "cannot check the access of a producer", "producer", producer)
+			continue
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		names := make([]string, len(missing))
+		for i, m := range missing {
+			names[i] = m.String()
+		}
+		refused = append(refused, fmt.Sprintf("%s producer: %s", producer, strings.Join(names, ", ")))
+	}
+	if len(refused) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s is not allowed what these producers need: %s. Grant it with %s",
+		operatorAccount(ctx, c), strings.Join(refused, "; "), producersInstall)
+}
+
+// operatorAccount names the ServiceAccount c acts as, as far as the API server
+// says.
+func operatorAccount(ctx context.Context, c client.Client) string {
+	review := &authenticationv1.SelfSubjectReview{}
+	if err := c.Create(ctx, review); err == nil {
+		if name, ok := strings.CutPrefix(review.Status.UserInfo.Username, "system:serviceaccount:"); ok {
+			return "ServiceAccount " + strings.Replace(name, ":", "/", 1)
+		}
+	}
+	return "the operator's ServiceAccount"
 }

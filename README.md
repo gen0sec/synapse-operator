@@ -705,6 +705,17 @@ East-west visibility shows which workload talks to which inside the cluster. Two
 - **A producer without a key starts, logs once and stays idle.** It reads the key at start, so creating the Secret later changes nothing until the producers restart: `kubectl -n synapse-os rollout restart deployment/synapse-operator-producers`.
 - **`--download-api-url`** is the base URL they upload to. It defaults to `https://api.gen0sec.com/v1`, the same URL the agent downloads from. If you change it, the agent MUST download from the same place: set `platform.identity.url` and `platform.policy_edges.url` in `spec.config`.
 
+**RBAC.** `config/rbac-producers.yaml` grants what the producers read. A producer needs `list` and `watch` on:
+
+| Producer | Resources |
+|---|---|
+| `--identity-producer` | `pods`, `services`, `ingresses`, `serviceaccounts`, `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` |
+| `--edge-producer` | `pods`, `namespaces`, `networkpolicies` |
+
+- The grants MUST be cluster-wide. With `--namespace`, the namespaced resources MAY be granted in that namespace only.
+- A Helm install MUST use the helm-charts `synapse-operator` chart 3.1.0 or later to run the producers of operator 0.4.0 or later. Enable `identityProducer` / `edgeProducer` in its values.
+- With an API key set, a missing grant stops the operator at startup. The error `producers cannot run` names the ServiceAccount and every missing `verb group/resource`. Grant them, and the pod starts on its next restart.
+
 **The declared-edge format.** `--edge-producer` writes one line per declared edge and per governed workload:
 
 ```
