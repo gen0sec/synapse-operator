@@ -57,6 +57,9 @@ type AgentConfigInput struct {
 	// SnippetFiles are the names of the snippet files of spec.snippet, in
 	// run order. They are required when spec.snippet is set.
 	SnippetFiles []string
+	// OTLPSecrets are the values of the headers of spec.telemetry.otlp that
+	// come from a Secret, by header name.
+	OTLPSecrets map[string]string
 }
 
 // AgentConfigOutput is a rendered config.yaml. It can carry the platform API
@@ -225,6 +228,18 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 		}, raw, specPath.Child("config"))...)
 	}
 
+	// Owned only while the field is set, like the baseline above.
+	var headers map[string]string
+	otlp := agentOTLP(spec)
+	if otlp != nil {
+		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
+			{"telemetry.otlp", "use spec.telemetry.otlp instead, or unset it"},
+		}, raw, specPath.Child("config"))...)
+		var headerErrs field.ErrorList
+		headers, headerErrs = otlpHeaders(otlp, in.OTLPSecrets)
+		errs = append(errs, headerErrs...)
+	}
+
 	observer := agentObserverSettings(spec.Capture)
 	errs = append(errs, checkObserverConflicts(observer, spec.Capture, raw, specPath)...)
 
@@ -314,6 +329,12 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 	}
 	if apiKey != "" {
 		setConfig(cfg, "platform.api_key", apiKey)
+	}
+	if otlp != nil && otlp.Endpoint != "" {
+		setConfig(cfg, "telemetry.otlp.endpoint", otlp.Endpoint)
+	}
+	if len(headers) > 0 {
+		setConfig(cfg, "telemetry.otlp.headers", headers)
 	}
 	if id := spec.Platform; id != nil && id.Identity != nil {
 		if id.Identity.Enabled != nil {

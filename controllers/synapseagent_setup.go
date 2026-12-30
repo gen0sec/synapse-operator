@@ -45,6 +45,10 @@ const agentSnippetConfigMapIndex = "spec.snippet.flowByAxon.configMapRef.name"
 // comes from, so a change to that Secret finds the agents that read it.
 const agentAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
 
+// agentHeaderSecretIndex is the same for the Secrets the OTLP headers come
+// from.
+const agentHeaderSecretIndex = "spec.telemetry.otlp.headers.valueFrom.secretKeyRef.name"
+
 // SetupAgentControllers registers the controller that runs SynapseAgent
 // resources. clusterID is the operator's cluster id, which an agent with
 // identity enabled takes unless its spec names one; it may be empty, and it
@@ -130,6 +134,23 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseAgent{}, agentHeaderSecretIndex,
+		func(obj client.Object) []string {
+			otlp := agentOTLP(&obj.(*synapsev1alpha1.SynapseAgent).Spec)
+			if otlp == nil {
+				return nil
+			}
+			var names []string
+			for _, h := range otlp.Headers {
+				if h.ValueFrom != nil {
+					names = append(names, h.ValueFrom.SecretKeyRef.Name)
+				}
+			}
+			return names
+		})
+	if err != nil {
+		return err
+	}
 	// What an agent reads is the user's, not the agent's, so it is found
 	// through an index rather than through ownership.
 	readersOf := func(kind string, indexes ...string) handler.EventHandler {
@@ -164,7 +185,7 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.DaemonSet{}).
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&corev1.Secret{}).
-		Watches(&corev1.Secret{}, readersOf("Secret", agentAPIKeySecretIndex, agentRuleSecretIndex)).
+		Watches(&corev1.Secret{}, readersOf("Secret", agentAPIKeySecretIndex, agentRuleSecretIndex, agentHeaderSecretIndex)).
 		Watches(&corev1.ConfigMap{}, readersOf("ConfigMap", agentRuleConfigMapIndex, agentSnippetConfigMapIndex), builder.OnlyMetadata).
 		Watches(&corev1.Node{}, followCluster, builder.WithPredicates(agentNodePredicate())).
 		Watches(&corev1.Service{}, followCluster, builder.WithPredicates(agentServicePredicate()))

@@ -178,6 +178,15 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
+	headerSecrets, reason, message, err := resolveOTLPHeaders(ctx, r.Client, agent.Namespace, &agent.Spec)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
 	var ruleSources []synapsev1alpha1.AgentIDSRuleSource
 	if agent.Spec.IDS != nil {
 		ruleSources = agent.Spec.IDS.Rules
@@ -214,7 +223,7 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
-	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules), SnippetFiles: agentRuleFileNames(snippets)})
+	cfg, err := RenderAgentConfig(AgentConfigInput{Agent: agent, APIKey: apiKey, HomeNet: homeNet, ClusterID: r.ClusterID, RuleFiles: agentRuleFileNames(rules), SnippetFiles: agentRuleFileNames(snippets), OTLPSecrets: headerSecrets})
 	if err != nil {
 		o.invalid(ReasonInvalidConfig, err.Error())
 		return o, nil
@@ -249,7 +258,8 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 	}
 	// The check comes last before the first write, so that a refused or
 	// pending config leaves the Secret and the DaemonSet as they are.
-	if held, err := r.checkConfig(ctx, agent, o, cfg.RestartHash, apiKey, objects[0].(*corev1.Secret).Data); err != nil {
+	if held, err := r.checkConfig(ctx, agent, o, cfg.RestartHash, apiKey,
+		otlpRedactions(&agent.Spec, headerSecrets), objects[0].(*corev1.Secret).Data); err != nil {
 		return nil, err
 	} else if held {
 		return o, nil
@@ -292,12 +302,14 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 // The key is the image and the RestartHash. A change Synapse reloads on its
 // own is not checked: it has no startup to refuse it, and the Secret is
 // written in place as before.
-func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapsev1alpha1.SynapseAgent, o *agentOutcome, restartHash, apiKey string, data map[string][]byte) (bool, error) {
+func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapsev1alpha1.SynapseAgent, o *agentOutcome, restartHash, apiKey string, redact []string, data map[string][]byte) (bool, error) {
 	if r.Checker == nil {
 		return false, nil
 	}
 	policy := checkPolicy(agent.Spec.ConfigCheck)
-	d, err := decideCheck(ctx, r.Checker, agentCheckInput(agent, restartHash, apiKey, policy, data), agent.Status.ConfigCheck,
+	in := agentCheckInput(agent, restartHash, apiKey, policy, data)
+	in.Redact = redact
+	d, err := decideCheck(ctx, r.Checker, in, agent.Status.ConfigCheck,
 		meta.FindStatusCondition(agent.Status.Conditions, ConditionConfigValid))
 	if err != nil {
 		return false, err
