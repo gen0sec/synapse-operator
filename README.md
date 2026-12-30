@@ -713,7 +713,7 @@ East-west visibility shows which workload talks to which inside the cluster. Two
 | `--edge-producer` | `pods`, `namespaces`, `networkpolicies` |
 
 - The grants MUST be cluster-wide. With `--namespace`, the namespaced resources MAY be granted in that namespace only.
-- A Helm install MUST use the helm-charts `synapse-operator` chart 3.1.0 or later to run the producers of operator 0.4.0 or later. Enable `identityProducer` / `edgeProducer` in its values.
+- From operator 0.3.0 the identity producer reads `serviceaccounts`, `roles`, `rolebindings`, `clusterroles` and `clusterrolebindings`. A Helm install MUST use the helm-charts `synapse-operator` chart 3.0.0 or later (or `synapse-stack` 0.15.0 or later). Enable `identityProducer` / `edgeProducer` in its values.
 - With an API key set, a missing grant stops the operator at startup. The error `producers cannot run` names the ServiceAccount and every missing `verb group/resource`. Grant them, and the pod starts on its next restart.
 
 **The declared-edge format.** `--edge-producer` writes one line per declared edge and per governed workload:

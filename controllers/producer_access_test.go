@@ -118,7 +118,7 @@ func TestCheckProducersAccess_Message(t *testing.T) {
 	want := "ServiceAccount synapse-os/producers is not allowed what these producers need: " +
 		"identity producer: list serviceaccounts, watch rbac.authorization.k8s.io/roles; " +
 		"edge producer: watch namespaces. " +
-		"Grant it with config/rbac-producers.yaml, or with the helm-charts synapse-operator chart 3.1.0 or later " +
+		"Grant it with config/rbac-producers.yaml, or with the helm-charts synapse-operator chart 3.0.0 or later (or synapse-stack 0.15.0 or later) " +
 		"with identityProducer / edgeProducer enabled"
 	if err.Error() != want {
 		t.Errorf("error = %q\nwant %q", err, want)

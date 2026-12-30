@@ -161,7 +161,7 @@ const (
 )
 
 // producersInstall is where what CheckProducersAccess finds missing comes from.
-const producersInstall = "config/rbac-producers.yaml, or with the helm-charts synapse-operator chart 3.1.0 or later " +
+const producersInstall = "config/rbac-producers.yaml, or with the helm-charts synapse-operator chart 3.0.0 or later (or synapse-stack 0.15.0 or later) " +
 	"with identityProducer / edgeProducer enabled"
 
 type producerResource struct {
