@@ -364,11 +364,7 @@ func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, redact ...
 // key and caps the result.
 func checkMessage(raw string, redact ...string) string {
 	// Before the lines are split: a binary key can hold a newline.
-	for _, v := range redact {
-		if v != "" {
-			raw = strings.ReplaceAll(raw, v, "[redacted]")
-		}
-	}
+	raw = redactAll(raw, redact)
 	var keep []string
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
@@ -743,4 +739,35 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 		d.Message = "waiting for synapse --check-config"
 	}
 	return d, nil
+}
+
+// redactAll replaces every occurrence of every value. All are found in raw
+// before any is replaced, so values that overlap leave no fragment.
+func redactAll(raw string, values []string) string {
+	secret := make([]bool, len(raw))
+	// starts marks where an occurrence begins that no earlier one reaches into.
+	starts := make([]bool, len(raw))
+	for i := range raw {
+		for _, v := range values {
+			if v == "" || !strings.HasPrefix(raw[i:], v) {
+				continue
+			}
+			if !secret[i] {
+				starts[i] = true
+			}
+			for j := i; j < i+len(v); j++ {
+				secret[j] = true
+			}
+		}
+	}
+	var out strings.Builder
+	for i := range len(raw) {
+		switch {
+		case !secret[i]:
+			out.WriteByte(raw[i])
+		case starts[i]:
+			out.WriteString("[redacted]")
+		}
+	}
+	return out.String()
 }

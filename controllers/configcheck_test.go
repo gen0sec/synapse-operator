@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -327,6 +328,27 @@ func TestCheckMessage_RedactsTheAPIKey(t *testing.T) {
 	}
 	if got := checkMessage("error: nothing secret", ""); !strings.Contains(got, "nothing secret") {
 		t.Errorf("an empty key must redact nothing: %q", got)
+	}
+}
+
+// A value inside another, or running into another, leaves nothing of either.
+func TestCheckMessage_RedactsOverlappingValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, want string
+		values          []string
+	}{
+		{"one inside another", "error: got Bearer abcdef", "error: got [redacted]", []string{"abc", "Bearer abcdef"}},
+		{"two that run into each other", "error: got abcdef!", "error: got [redacted]!", []string{"abcd", "cdef"}},
+		{"one that runs into itself", "error: got ababa!", "error: got [redacted]!", []string{"aba"}},
+		{"two side by side", "error: got abcxyz", "error: got [redacted][redacted]", []string{"xyz", "abc"}},
+	} {
+		reversed := slices.Clone(tc.values)
+		slices.Reverse(reversed)
+		for _, values := range [][]string{tc.values, reversed} {
+			if got := checkMessage(tc.raw, values...); got != tc.want {
+				t.Errorf("%s, %q: got %q, want %q", tc.name, values, got, tc.want)
+			}
+		}
 	}
 }
 
