@@ -102,6 +102,8 @@ type checkInput struct {
 
 	// Args are the arguments of the Synapse container.
 	Args []string
+	// ExtraEnv is added to synapseEnv for this workload's check.
+	ExtraEnv []corev1.EnvVar
 	// Volumes and Mounts are what the pod mounts besides the companion.
 	Volumes []corev1.Volume
 	Mounts  []corev1.VolumeMount
@@ -252,7 +254,7 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 						Name:  "synapse",
 						Image: in.Image,
 						Args:  in.Args,
-						Env:   synapseEnv(),
+						Env:   append(synapseEnv(), in.ExtraEnv...),
 						SecurityContext: &corev1.SecurityContext{
 							Privileged:               kptr.To(false),
 							AllowPrivilegeEscalation: kptr.To(false),
