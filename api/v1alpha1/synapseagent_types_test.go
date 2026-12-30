@@ -52,6 +52,11 @@ func TestSynapseAgent_Rejects(t *testing.T) {
 		mutate func(*v1alpha1.SynapseAgent)
 		want   string // substring of the API server's message
 	}{
+		{"egress IDS with the IDS off",
+			func(a *v1alpha1.SynapseAgent) {
+				a.Spec.IDS = &v1alpha1.AgentIDSSpec{Enabled: ptr.To(false), Egress: true}
+			},
+			"egress needs the IDS on"},
 		{"no image",
 			func(a *v1alpha1.SynapseAgent) { a.Spec.Image = "" },
 			"spec.image"},
@@ -423,6 +428,21 @@ func TestSynapseAgent_AcceptsTags(t *testing.T) {
 	a.Spec.Tags = append(manyTags(63), "web-*")
 	a.Spec.ExcludeTags = []string{"a", "x_y-9", "prefix-*", strings.Repeat("a", 64), strings.Repeat("b", 64) + "*"}
 	mustCreateAgent(t, a)
+}
+
+func TestSynapseAgent_AcceptsEgressIDS(t *testing.T) {
+	cases := map[string]v1alpha1.AgentIDSSpec{
+		"egress with the IDS on by default": {Egress: true},
+		"egress with the IDS on":            {Enabled: ptr.To(true), Egress: true},
+		"no egress with the IDS off":        {Enabled: ptr.To(false)},
+	}
+	for name, ids := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := validAgent()
+			a.Spec.IDS = &ids
+			mustCreateAgent(t, a)
+		})
+	}
 }
 
 // The Go type always sends enabled, so a missing one needs raw JSON.

@@ -1213,6 +1213,14 @@ spec:
               ids:
                 description: IDS configures the intrusion detection of the agent.
                 properties:
+                  egress:
+                    description: |-
+                      Egress turns on the detection on traffic that leaves the node. The IDS
+                      must be on. It needs a Synapse image built with the egress-ids feature.
+                      The published image is not, so on that image this does nothing, and
+                      Synapse does not report it. Synapse also ignores it when spec.config
+                      sets network.interfaces; the EgressIDSApplied condition says so.
+                    type: boolean
                   enabled:
                     description: Enabled turns the intrusion detection on or off.
                       Empty means true.
@@ -1283,6 +1291,10 @@ spec:
                     maxItems: 16
                     type: array
                 type: object
+                x-kubernetes-validations:
+                - message: 'egress needs the IDS on: enabled must not be false'
+                  rule: '!has(self.egress) || !self.egress || !has(self.enabled) ||
+                    self.enabled'
               image:
                 description: Image is the Synapse container image, tag or digest included.
                 minLength: 1

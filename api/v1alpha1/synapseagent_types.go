@@ -454,6 +454,8 @@ type EveLogSpec struct {
 }
 
 // AgentIDSSpec configures the intrusion detection of the agent.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.egress) || !self.egress || !has(self.enabled) || self.enabled",message="egress needs the IDS on: enabled must not be false"
 type AgentIDSSpec struct {
 	// Enabled turns the intrusion detection on or off. Empty means true.
 	//
@@ -465,6 +467,15 @@ type AgentIDSSpec struct {
 	//
 	// +optional
 	EnforceBlock *bool `json:"enforceBlock,omitempty"`
+
+	// Egress turns on the detection on traffic that leaves the node. The IDS
+	// must be on. It needs a Synapse image built with the egress-ids feature.
+	// The published image is not, so on that image this does nothing, and
+	// Synapse does not report it. Synapse also ignores it when spec.config
+	// sets network.interfaces; the EgressIDSApplied condition says so.
+	//
+	// +optional
+	Egress bool `json:"egress,omitempty"`
 
 	// HomeNet lists the CIDRs that count as the protected network. Empty
 	// means the operator computes it from the cluster.
