@@ -700,6 +700,16 @@ func (d checkDecision) Valid() metav1.Condition {
 	return metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: d.Reason, Message: d.Message}
 }
 
+// judge is what res says about in: a refusal is no verdict while the check
+// lacks a volume, since the missing files may be its cause.
+func (in checkInput) judge(res checkResult) checkResult {
+	if res.State == checkFailed && len(in.Unmirrored) > 0 {
+		return checkResult{State: checkNotRun, Message: fmt.Sprintf("synapse refused the configuration, but the check cannot mirror the volumes %s: %s",
+			strings.Join(in.Unmirrored, ", "), res.Message)}
+	}
+	return res
+}
+
 // decideCheck runs the check for in, unless the status already holds its
 // verdict. valid is the ConfigValid condition now stored, which keeps the
 // message of an earlier refusal.
@@ -733,11 +743,7 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 	if err != nil {
 		return checkDecision{}, err
 	}
-	if res.State == checkFailed && len(in.Unmirrored) > 0 {
-		// The refusal may come from a volume the check does not have.
-		res = checkResult{State: checkNotRun, Message: fmt.Sprintf("synapse refused the configuration, but the check cannot mirror the volumes %s: %s",
-			strings.Join(in.Unmirrored, ", "), res.Message)}
-	}
+	res = in.judge(res)
 	gen := in.Generation
 	if res.Generation != 0 {
 		gen = res.Generation

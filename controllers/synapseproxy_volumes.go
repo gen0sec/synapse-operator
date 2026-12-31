@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"path"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -20,11 +21,20 @@ func validateProxyVolumes(spec *synapsev1alpha1.SynapseProxySpec) string {
 }
 
 // proxyCheckMounts is what a check gets of the user's volumes, and the suffix
-// of the check's key. All are empty without user volumes.
+// of the check's key. All are empty without user volumes. Refused volumes are
+// not mirrored: no Pod could be made from them.
 func proxyCheckMounts(spec *synapsev1alpha1.SynapseProxySpec) (volumes []corev1.Volume, mounts []corev1.VolumeMount, unmirrored []string, suffix string) {
 	if len(spec.Volumes)+len(spec.VolumeMounts) == 0 {
 		return nil, nil, nil, ""
 	}
-	volumes, mounts, unmirrored = mirrorVolumes(spec.Volumes, spec.VolumeMounts)
+	if validateProxyVolumes(spec) == "" {
+		volumes, mounts, unmirrored = mirrorVolumes(spec.Volumes, spec.VolumeMounts)
+	} else {
+		for _, m := range spec.VolumeMounts {
+			if !slices.Contains(unmirrored, m.Name) {
+				unmirrored = append(unmirrored, m.Name)
+			}
+		}
+	}
 	return volumes, mounts, unmirrored, "/" + checkMountsHash(volumes, mounts, unmirrored)
 }

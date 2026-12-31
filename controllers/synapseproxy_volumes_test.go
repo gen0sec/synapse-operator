@@ -6,11 +6,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
@@ -356,6 +358,144 @@ func TestRoutesCheckInput_KeyFollowsTheUserVolumes(t *testing.T) {
 			// A generation would check a settled refusal for ever.
 			if b.Generation != 0 {
 				t.Errorf("generation = %d", b.Generation)
+			}
+		})
+	}
+}
+
+// refusedVolumes are specs the proxy refuses and no Pod could be made from.
+func refusedVolumes() map[string]func(*synapsev1alpha1.SynapseProxySpec) {
+	return map[string]func(*synapsev1alpha1.SynapseProxySpec){
+		"reserved name": proxyVolumes(
+			[]corev1.Volume{rulesConfigMapVolume("config")},
+			[]corev1.VolumeMount{{Name: "config", MountPath: "/mnt/x"}}),
+		"reserved mount path": proxyVolumes(
+			[]corev1.Volume{rulesConfigMapVolume("rules")},
+			[]corev1.VolumeMount{{Name: "rules", MountPath: proxyConfigDir}}),
+	}
+}
+
+func TestProxyCheckInput_RefusedVolumesAreNotMirrored(t *testing.T) {
+	plain := []checkInput{stickyRoutesCheckInput(edgeProxy()), tenantCheckInput(edgeProxy())}
+	for name, mutate := range refusedVolumes() {
+		t.Run(name, func(t *testing.T) {
+			p := edgeProxy(mutate)
+			for i, in := range []checkInput{stickyRoutesCheckInput(p), tenantCheckInput(p)} {
+				if !slices.Equal(volumeNames(in.Volumes), volumeNames(plain[i].Volumes)) ||
+					!slices.Equal(mountPaths(in.Mounts), mountPaths(plain[i].Mounts)) {
+					t.Errorf("the check mounts refused volumes: %v at %v", volumeNames(in.Volumes), mountPaths(in.Mounts))
+				}
+				if want := []string{p.Spec.VolumeMounts[0].Name}; !slices.Equal(in.Unmirrored, want) {
+					t.Errorf("unmirrored = %v, want %v", in.Unmirrored, want)
+				}
+				if in.Key() == plain[i].Key() {
+					t.Error("the key does not follow the user volumes")
+				}
+			}
+		})
+	}
+}
+
+func TestRoutesCheck_RefusedVolumesGiveNoVerdict(t *testing.T) {
+	for name, mutate := range refusedVolumes() {
+		for _, policy := range []synapsev1alpha1.ConfigCheckPolicy{synapsev1alpha1.ConfigCheckIfPossible, synapsev1alpha1.ConfigCheckRequired} {
+			t.Run(name+"/"+string(policy), func(t *testing.T) {
+				e := newProxyEnv(t)
+				p := e.running(routesOptIn(policy))
+				events := e.withRoutesChecker(real)
+				old := e.routesFile(p)
+				e.edit(p, mutate)
+
+				e.route(p, "shop.example.com", nil)
+				e.renderRoutes(p)
+				jobs := e.routesJobs()
+				if len(jobs) != 1 {
+					t.Fatalf("want one routes check Job, have %d; events %v", len(jobs), drain(events))
+				}
+				e.renderRoutes(p)
+				e.ran(jobs[0], 1, "error: rules: no such file\n")
+				e.renderRoutes(p)
+				e.reloaded(p)
+
+				mounted := p.Spec.VolumeMounts[0].Name
+				if policy == synapsev1alpha1.ConfigCheckRequired {
+					if e.routesFile(p) != old {
+						t.Error("an unchecked routes file was applied under policy Required")
+					}
+				} else {
+					if !strings.Contains(e.routesFile(p), "shop.example.com") {
+						t.Error("the routes were held although the check had no verdict")
+					}
+					if rc := p.Status.RoutesCheck; rc == nil || rc.Result != synapsev1alpha1.ConfigCheckNotRun {
+						t.Errorf("status.routesCheck is %+v", rc)
+					}
+				}
+				got := drain(events)
+				if !hasEvent(got, "cannot mirror the volumes "+mounted) || hasEvent(got, "Warning CheckConfigFailed") {
+					t.Errorf("events = %v", got)
+				}
+				e.reconcile(p)
+				wantCondition(t, p, ConditionConfigValid, metav1.ConditionFalse, ReasonInvalidVolumes)
+			})
+		}
+	}
+}
+
+func TestTenantStep_ARefusalWithAnUnmirroredVolumeIsNoVerdict(t *testing.T) {
+	for name, passedBefore := range map[string]bool{"never passed": false, "passed before": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newProxyEnv(t)
+			p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+			e.edit(p, hostMounted())
+			e.tenantCM("tenant", page("<p>one</p>"))
+			claims := []string{"a.example.com=tenant"}
+			t0 := time.Now()
+			off := time.Duration(0)
+			now := func() time.Time { return t0.Add(off) }
+			e.routes.Checker.(*jobChecker).Now = now
+			ev := &objEvents{}
+			want, wantInUse, wantEvent := "NotRun", 0, "could not be checked and are not used"
+			if passedBefore {
+				e.ran(e.tenantCheck(p, claims...), 0, "")
+				e.tenantRun(p, claims...)
+				e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Image = "example.test/synapse:2.0.0" })
+				want, wantInUse, wantEvent = "Passed", 1, "the pages that passed before stay in use"
+			}
+			e.tenantRunWith(p, ev, now, claims...)
+			job := e.onlyTenantJob()
+			e.tenantRunWith(p, ev, now, claims...)
+			e.ran(job, 1, "error: rules: no such file\n")
+			ev.got = nil
+
+			s, m := e.tenantRunWith(p, ev, now, claims...)
+			if len(m.tenantPassed) != wantInUse {
+				t.Errorf("sets in use = %v, want %d", passedNames(m), wantInUse)
+			}
+			if got := e.ledger(p)[e.ns+"/tenant"].Result; got != want {
+				t.Errorf("the verdict is %q, want %s", got, want)
+			}
+			if s.Requeue != checkNotRunRetry {
+				t.Errorf("requeue = %s, want %s", s.Requeue, checkNotRunRetry)
+			}
+			if got := ev.reason(ReasonCheckConfigFailed); len(got) != 0 {
+				t.Errorf("the pages were blamed: %v", got)
+			}
+			got := ev.reason(ReasonCheckConfigNotRun)
+			if !slices.ContainsFunc(got, func(line string) bool {
+				return strings.HasPrefix(line, p.Namespace+"/"+p.Name+" ") &&
+					strings.Contains(line, wantEvent) && strings.Contains(line, "cannot mirror the volumes host")
+			}) {
+				t.Errorf("events = %v", got)
+			}
+
+			// The Job's TTL removes it before the retry.
+			if err := e.k8s.Delete(e.ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+				t.Fatal(err)
+			}
+			off = checkNotRunRetry + time.Minute
+			e.tenantRunWith(p, ev, now, claims...)
+			if retry := e.onlyTenantJob(); retry.UID == job.UID {
+				t.Error("the check was not tried again")
 			}
 		})
 	}
