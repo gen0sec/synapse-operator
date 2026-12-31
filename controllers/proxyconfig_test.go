@@ -134,6 +134,10 @@ func TestRenderProxyConfig_Golden(t *testing.T) {
 				{Name: "https", Port: 443, Protocol: "TLS", TCPMSS: &mss},
 			}
 		})},
+		"otlp": {
+			Proxy:       proxyForConfig(proxyOTLP(synapsev1alpha1.OTLPHeader{Name: "x-tenant", Value: "blue"}, secretHeader("authorization", "otlp"))),
+			OTLPSecrets: map[string]string{"authorization": "Bearer t-1\n"},
+		},
 		"tags": {Proxy: proxyForConfig(proxyWithTags([]string{"web-*", "db"}, []string{"canary"}))},
 		"server": {Proxy: proxyForConfig(func(s *synapsev1alpha1.SynapseProxySpec) {
 			threads, ws, pool, tasks := intstr.FromInt32(8), false, int32(512), int32(4)

@@ -1,6 +1,6 @@
 package v1alpha1
 
-// OTLPSpec is the OTLP exporter of the agent.
+// OTLPSpec is an OTLP exporter.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.headers) || has(self.endpoint)",message="headers needs endpoint"
 // +kubebuilder:validation:XValidation:rule="!has(self.headers) || self.headers.all(h, self.headers.exists_one(o, o.name.lowerAscii() == h.name.lowerAscii()))",message="header names must be unique, whatever their case"
@@ -42,7 +42,7 @@ type OTLPHeader struct {
 
 // OTLPHeaderSource is where a header value comes from.
 type OTLPHeaderSource struct {
-	// SecretKeyRef names a Secret key, in the agent's namespace, that holds
+	// SecretKeyRef names a Secret key, in the resource's namespace, that holds
 	// the whole header value.
 	SecretKeyRef SecretKeyReference `json:"secretKeyRef"`
 }

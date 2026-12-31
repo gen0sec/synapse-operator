@@ -2347,6 +2347,71 @@ spec:
                 maxItems: 64
                 type: array
                 x-kubernetes-list-type: set
+              telemetry:
+                description: Telemetry configures what the proxy exports about itself.
+                properties:
+                  otlp:
+                    description: |-
+                      OTLP sets where the proxy sends its telemetry. While it is set the
+                      operator owns telemetry.otlp, and spec.config may not set it.
+                    properties:
+                      endpoint:
+                        description: Endpoint is the base URL of the collector.
+                        minLength: 1
+                        type: string
+                      headers:
+                        description: Headers are sent with every export request.
+                        items:
+                          description: OTLPHeader is one header of an export request.
+                          properties:
+                            name:
+                              description: Name is the header name.
+                              maxLength: 256
+                              minLength: 1
+                              type: string
+                            value:
+                              description: Value is the header value, as written.
+                              minLength: 1
+                              type: string
+                            valueFrom:
+                              description: ValueFrom takes the header value from elsewhere.
+                              properties:
+                                secretKeyRef:
+                                  description: |-
+                                    SecretKeyRef names a Secret key, in the resource's namespace, that holds
+                                    the whole header value.
+                                  properties:
+                                    key:
+                                      description: Key is the key within the Secret.
+                                      minLength: 1
+                                      type: string
+                                    name:
+                                      description: Name is the name of the Secret.
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - key
+                                  - name
+                                  type: object
+                              required:
+                              - secretKeyRef
+                              type: object
+                          required:
+                          - name
+                          type: object
+                          x-kubernetes-validations:
+                          - message: exactly one of value and valueFrom must be set
+                            rule: has(self.value) != has(self.valueFrom)
+                        maxItems: 16
+                        type: array
+                    type: object
+                    x-kubernetes-validations:
+                    - message: headers needs endpoint
+                      rule: '!has(self.headers) || has(self.endpoint)'
+                    - message: header names must be unique, whatever their case
+                      rule: '!has(self.headers) || self.headers.all(h, self.headers.exists_one(o,
+                        o.name.lowerAscii() == h.name.lowerAscii()))'
+                type: object
               tls:
                 description: TLS configures TLS termination on the TLS listeners.
                 properties:

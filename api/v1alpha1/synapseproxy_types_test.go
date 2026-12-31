@@ -1128,3 +1128,61 @@ func TestSynapseProxy_TenantConfigMapsOffNeedsNoRoutesCheck(t *testing.T) {
 	p.Spec.ResponsePages.AllowTenantConfigMaps = false
 	mustCreate(t, p)
 }
+
+func proxyOTLP(endpoint string, headers ...v1alpha1.OTLPHeader) func(*v1alpha1.SynapseProxy) {
+	return func(p *v1alpha1.SynapseProxy) {
+		p.Spec.Telemetry = &v1alpha1.ProxyTelemetrySpec{OTLP: &v1alpha1.OTLPSpec{Endpoint: endpoint, Headers: headers}}
+	}
+}
+
+func TestSynapseProxy_AcceptsOTLPHeaders(t *testing.T) {
+	p := validProxy()
+	proxyOTLP("https://collector.example.test",
+		v1alpha1.OTLPHeader{Name: "x-tenant", Value: "blue"},
+		otlpSecretHeader("authorization"))(p)
+	mustCreate(t, p)
+	if p.Spec.Telemetry == nil || p.Spec.Telemetry.OTLP == nil || len(p.Spec.Telemetry.OTLP.Headers) != 2 {
+		t.Errorf("spec.telemetry = %+v, want it kept", p.Spec.Telemetry)
+	}
+
+	bare := validProxy()
+	proxyOTLP("https://collector.example.test")(bare)
+	mustCreate(t, bare)
+}
+
+func TestSynapseProxy_RejectsOTLPHeaders(t *testing.T) {
+	const url = "https://collector.example.test"
+	both := otlpSecretHeader("authorization")
+	both.Value = "Bearer x"
+	cases := map[string]struct {
+		mutate func(*v1alpha1.SynapseProxy)
+		want   string
+	}{
+		"value and valueFrom": {proxyOTLP(url, both), "exactly one of value and valueFrom"},
+		"neither value nor valueFrom": {proxyOTLP(url, v1alpha1.OTLPHeader{Name: "authorization"}),
+			"exactly one of value and valueFrom"},
+		"a name used twice": {proxyOTLP(url, otlpSecretHeader("authorization"),
+			v1alpha1.OTLPHeader{Name: "authorization", Value: "x"}), "header names must be unique"},
+		"a name used twice in another case": {proxyOTLP(url, otlpSecretHeader("authorization"),
+			v1alpha1.OTLPHeader{Name: "Authorization", Value: "x"}), "header names must be unique"},
+		"headers without an endpoint": {proxyOTLP("", otlpSecretHeader("authorization")),
+			"headers needs endpoint"},
+		"an empty name": {proxyOTLP(url, v1alpha1.OTLPHeader{Value: "x"}), "spec.telemetry.otlp.headers[0].name"},
+		"a secretKeyRef without a key": {proxyOTLP(url, v1alpha1.OTLPHeader{Name: "a", ValueFrom: &v1alpha1.OTLPHeaderSource{
+			SecretKeyRef: v1alpha1.SecretKeyReference{Name: "otlp"}}}), "secretKeyRef.key"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			c.mutate(p)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want Invalid with %q", err, c.want)
+			}
+		})
+	}
+}

@@ -324,6 +324,9 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		if err != nil {
 			return false, err
 		}
+		if name == secretName {
+			redact = append(redact, proxyConfigRedactions(s.Data[proxyConfigKey])...)
+		}
 		if name == proxyStickyKeyName(p) {
 			if k := s.Data[proxyStickyKey]; len(k) > 0 {
 				redact = append(redact, string(k))

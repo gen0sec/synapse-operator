@@ -105,6 +105,28 @@ func TestProxy_FollowsItsInputs(t *testing.T) {
 		return ""
 	})
 
+	// The same for the Secret of a telemetry header.
+	e.edit(p, proxyOTLP(secretHeader("authorization", "otlp")))
+	condition("a missing header Secret is reported", ConditionConfigValid, ReasonSecretNotFound)
+	before := e.configSecretName()
+	token := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "otlp"}, Data: map[string][]byte{"authorization": []byte("Bearer t-1")}}
+	e.create(token)
+	mounts := func(old *string) func(*appsv1.Deployment) string {
+		return func(d *appsv1.Deployment) string {
+			if got := volumeNamed(t, d, "config").Secret.SecretName; got == *old {
+				return "the pods still mount " + got
+			}
+			return ""
+		}
+	}
+	deployment("the header Secret's arrival is applied", mounts(&before))
+	before = e.configSecretName()
+	token.Data["authorization"] = []byte("Bearer t-2")
+	if err := e.k8s.Update(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	deployment("a rotated header rolls the pods", mounts(&before))
+
 	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
 		replicas := int32(3)
 		s.Replicas = &replicas

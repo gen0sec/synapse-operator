@@ -59,6 +59,7 @@ type tenantStep struct {
 // tenantInputs is what a tenant check runs against: the proxy's config.
 type tenantInputs struct {
 	secretName, apiKey string
+	redact             []string
 }
 
 func (s *tenantStep) clock() time.Time {
@@ -116,7 +117,7 @@ func (s *tenantStep) loadInputs(ctx context.Context) (*tenantInputs, error) {
 	if msg != "" {
 		apiKey = ""
 	}
-	s.inputs = &tenantInputs{secretName: name, apiKey: apiKey}
+	s.inputs = &tenantInputs{secretName: name, apiKey: apiKey, redact: proxyConfigRedactions(secret.Data[proxyConfigKey])}
 	return s.inputs, nil
 }
 
@@ -124,6 +125,7 @@ func (s *tenantStep) checkInput(ts *tenantSet, in *tenantInputs) checkInput {
 	pages := &responsePageSet{Sets: ts.Set.Sets, Files: ts.Set.Files}
 	ci := proxyCheckInput(s.proxy, in.secretName, "", in.apiKey, synapsev1alpha1.ConfigCheckRequired, pages)
 	ci.Part = proxyPartTenantPagesCheck
+	ci.Redact = in.redact
 	ci.ConfigHash += ":" + in.secretName + ":" + ts.ID + ":" + ts.Hash
 	ci.RetryNotRun = true
 	return ci
