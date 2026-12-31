@@ -488,7 +488,8 @@ func TestTenantStep_ARefusalWithAnUnmirroredVolumeIsNoVerdict(t *testing.T) {
 				t.Errorf("events = %v", got)
 			}
 
-			// The Job's TTL removes it before the retry.
+			// Stands in for the Job's TTL of 600 s. A retry before that, at
+			// 300 s, reads the same refusal again.
 			if err := e.k8s.Delete(e.ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 				t.Fatal(err)
 			}
@@ -498,5 +499,233 @@ func TestTenantStep_ARefusalWithAnUnmirroredVolumeIsNoVerdict(t *testing.T) {
 				t.Error("the check was not tried again")
 			}
 		})
+	}
+}
+
+// absItemVolume passes validateProxyVolumes, and the API server refuses any
+// pod that has it.
+func absItemVolume() corev1.Volume {
+	v := rulesConfigMapVolume("rules")
+	v.ConfigMap.Items = []corev1.KeyToPath{{Key: "a", Path: "/abs"}}
+	return v
+}
+
+func absItemMounted() func(*synapsev1alpha1.SynapseProxySpec) {
+	return proxyVolumes(
+		[]corev1.Volume{absItemVolume()},
+		[]corev1.VolumeMount{{Name: "rules", MountPath: "/etc/synapse/rules"}})
+}
+
+const refusedJobMessage = "the API server refused the check Job: "
+
+func TestJobChecker_AJobTheAPIServerRefusesIsNoVerdict(t *testing.T) {
+	mode := int32(0o1000)
+	badMode := rulesConfigMapVolume("rules")
+	badMode.ConfigMap.DefaultMode = &mode
+	cases := []struct {
+		name, want string
+		volume     corev1.Volume
+	}{
+		{"absolute item path", "must be a relative path", absItemVolume()},
+		{"defaultMode out of range", "between 0 and 0777", badMode},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newProxyEnv(t)
+			p := e.running()
+			proxyVolumes([]corev1.Volume{c.volume},
+				[]corev1.VolumeMount{{Name: "rules", MountPath: "/etc/synapse/rules"}})(&p.Spec)
+			if msg := validateProxyVolumes(&p.Spec); msg != "" {
+				t.Fatalf("the operator refuses the volume itself: %s", msg)
+			}
+			checker := &jobChecker{Client: e.k8s, Reader: e.k8s, Now: real}
+
+			res, err := checker.Check(e.ctx, proxyCheckInput(p, "edge-config", "h", "", synapsev1alpha1.ConfigCheckIfPossible, nil))
+			if err != nil {
+				t.Fatalf("the check failed: %v", err)
+			}
+			if res.State != checkNotRun || !strings.HasPrefix(res.Message, refusedJobMessage) || !strings.Contains(res.Message, c.want) {
+				t.Errorf("result = %+v", res)
+			}
+			if len(res.Message) > checkMessageMax {
+				t.Errorf("the message is %d bytes", len(res.Message))
+			}
+		})
+	}
+}
+
+// A Job that replaces one of the same key can be refused too. The companion
+// of the removed Job stays in envtest, which has no garbage collector, and
+// must not block the next good Job.
+func TestJobChecker_ARefusedReplacementDoesNotBlockTheNextCheck(t *testing.T) {
+	bad := []corev1.Toleration{{Key: "a", Operator: corev1.TolerationOpExists, Value: "not allowed"}}
+	for _, finished := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pending", true: "retry"}[finished], func(t *testing.T) {
+			e := newProxyEnv(t)
+			p := e.running()
+			off := time.Duration(0)
+			checker := &jobChecker{Client: e.k8s, Reader: e.k8s, Now: func() time.Time { return time.Now().Add(off) }}
+			in := proxyCheckInput(p, "edge-config", "h", "", synapsev1alpha1.ConfigCheckRequired, nil)
+			check := func(in checkInput) checkResult {
+				t.Helper()
+				res, err := checker.Check(e.ctx, in)
+				if err != nil {
+					t.Fatalf("the check failed: %v", err)
+				}
+				return res
+			}
+			check(in)
+			check(in) // the companion
+			first := e.onlyCheckJob()
+			if finished {
+				e.ran(first, 2, "")
+				off = checkNotRunRetry + time.Minute
+			}
+			refused := in
+			refused.Tolerations = bad
+			if res := check(refused); res.State != checkNotRun || !strings.HasPrefix(res.Message, refusedJobMessage) {
+				t.Fatalf("result = %+v", res)
+			}
+			if jobs := e.checkJobs(); len(jobs) != 0 {
+				t.Fatalf("Jobs left: %d", len(jobs))
+			}
+			off = 0
+
+			for range 3 {
+				if res := check(in); res.State != checkPending {
+					t.Fatalf("result = %+v", res)
+				}
+			}
+			job := e.onlyCheckJob()
+			var cm corev1.ConfigMap
+			if !e.get(job.Name, &cm) || !metav1.IsControlledBy(&cm, &job) {
+				t.Errorf("the companion is not the new Job's: %v", cm.OwnerReferences)
+			}
+		})
+	}
+}
+
+func TestRoutesCheck_ARefusedCheckJobFollowsThePolicy(t *testing.T) {
+	for _, policy := range []synapsev1alpha1.ConfigCheckPolicy{synapsev1alpha1.ConfigCheckIfPossible, synapsev1alpha1.ConfigCheckRequired} {
+		t.Run(string(policy), func(t *testing.T) {
+			e := newProxyEnv(t)
+			p := e.running(routesOptIn(policy))
+			events := e.withRoutesChecker(real)
+			old := e.routesFile(p)
+			e.edit(p, absItemMounted())
+			e.route(p, "new.example.com", nil)
+
+			e.renderRoutes(p)
+			e.renderRoutes(p)
+			e.reloaded(p)
+
+			written := strings.Contains(e.routesFile(p), "new.example.com")
+			if want := policy == synapsev1alpha1.ConfigCheckIfPossible; written != want || !want && e.routesFile(p) != old {
+				t.Errorf("the change was written: %v, want %v", written, want)
+			}
+			rc := p.Status.RoutesCheck
+			held := policy == synapsev1alpha1.ConfigCheckRequired
+			if rc == nil || !held && rc.Result != synapsev1alpha1.ConfigCheckNotRun || held && rc.Reason != ReasonCheckConfigNotRun {
+				t.Errorf("status.routesCheck = %+v", rc)
+			}
+			if got := drain(events); !slices.ContainsFunc(got, func(line string) bool {
+				return strings.Contains(line, ReasonCheckConfigNotRun) && strings.Contains(line, refusedJobMessage)
+			}) {
+				t.Errorf("events = %v", got)
+			}
+		})
+	}
+}
+
+func TestProxy_ARefusedCheckJobHoldsTheConfigUnderRequired(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running(e.policy(synapsev1alpha1.ConfigCheckRequired))
+	first := e.configSecretName()
+	e.withChecker(real)
+	e.edit(p, absItemMounted())
+
+	e.reconcile(p)
+	res := e.reconcile(p)
+
+	if e.configSecretName() != first {
+		t.Error("the config was applied without a check")
+	}
+	c := wantCondition(t, p, ConditionConfigValid, metav1.ConditionUnknown, ReasonCheckConfigNotRun)
+	if !strings.Contains(c.Message, refusedJobMessage) {
+		t.Errorf("message = %q", c.Message)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > checkNotRunRetry {
+		t.Errorf("requeue = %s", res.RequeueAfter)
+	}
+}
+
+func TestTenantStep_ARefusedCheckJobIsNoVerdict(t *testing.T) {
+	for _, policy := range []synapsev1alpha1.ConfigCheckPolicy{synapsev1alpha1.ConfigCheckIfPossible, synapsev1alpha1.ConfigCheckRequired} {
+		for name, passedBefore := range map[string]bool{"never passed": false, "passed before": true} {
+			t.Run(string(policy)+" "+name, func(t *testing.T) {
+				e := newProxyEnv(t)
+				p, _ := e.tenantProxy(policy)
+				e.tenantCM("tenant", page("<p>one</p>"))
+				claims := []string{"a.example.com=tenant"}
+				if passedBefore {
+					e.ran(e.tenantCheck(p, claims...), 0, "")
+					e.tenantRun(p, claims...)
+				}
+				e.edit(p, absItemMounted())
+				ev := &objEvents{}
+
+				_, m := e.tenantRunWith(p, ev, real, claims...)
+
+				// Tenant pages that never passed are not used under any policy.
+				want := 0
+				if passedBefore {
+					want = 1
+				}
+				if len(m.tenantPassed) != want {
+					t.Errorf("sets in use = %v, want %d", passedNames(m), want)
+				}
+				if got := ev.reason(ReasonCheckConfigNotRun); !slices.ContainsFunc(got, func(line string) bool {
+					return strings.Contains(line, refusedJobMessage)
+				}) {
+					t.Errorf("events = %v", got)
+				}
+			})
+		}
+	}
+}
+
+// The API server allows Bidirectional only to a privileged container. The
+// proxy's and the agent's are privileged, and the check's is not.
+func TestCheckInput_BidirectionalMountIsMirroredWithoutPropagation(t *testing.T) {
+	bi, h2c := corev1.MountPropagationBidirectional, corev1.MountPropagationHostToContainer
+	mount := func(p *corev1.MountPropagationMode) []corev1.VolumeMount {
+		return []corev1.VolumeMount{{Name: "rules", MountPath: "/etc/synapse/rules", MountPropagation: p}}
+	}
+	volumes := []corev1.Volume{rulesConfigMapVolume("rules")}
+	for _, c := range []struct{ in, want *corev1.MountPropagationMode }{{&bi, nil}, {&h2c, &h2c}, {nil, nil}} {
+		user := mount(c.in)
+		_, mirrored, _ := mirrorVolumes(volumes, user)
+		if got := mirrored[0].MountPropagation; (got == nil) != (c.want == nil) || got != nil && *got != *c.want {
+			t.Errorf("mirrored propagation of %v = %v", c.in, got)
+		}
+		if user[0].MountPropagation != c.in {
+			t.Error("the user's mount was changed")
+		}
+	}
+
+	e := newProxyEnv(t)
+	p := e.running()
+	checker := &jobChecker{Client: e.k8s, Reader: e.k8s, Now: real}
+	proxyVolumes(volumes, mount(&bi))(&p.Spec)
+	agent := nodeAgent(withVolumes(volumes, mount(&bi)))
+	agent.Namespace = e.ns
+	for _, in := range []checkInput{
+		proxyCheckInput(p, "edge-config", "h", "", synapsev1alpha1.ConfigCheckIfPossible, nil),
+		agentCheckInput(agent, "rh", "", synapsev1alpha1.ConfigCheckIfPossible, nil),
+	} {
+		res, err := checker.Check(e.ctx, in)
+		if err != nil || res.State != checkPending {
+			t.Errorf("%s: result = %+v, err = %v", in.Kind, res, err)
+		}
 	}
 }

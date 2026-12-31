@@ -281,7 +281,7 @@ Before a configuration reaches the Deployment, the operator runs the proxy's own
 
 `spec.configCheck.policy` says what to do when the check gives no answer:
 
-| Policy | Check could not run (Jobs forbidden, no verdict in 120 s, any exit code but 0 and 1) |
+| Policy | Check could not run (Jobs forbidden, the check Job refused by the API server, no verdict in 120 s, any exit code but 0 and 1) |
 | --- | --- |
 | `IfPossible` (default) | The configuration is applied, with a Warning event `CheckConfigNotRun`. |
 | `Required` | The configuration is held, with `ConfigValid` Unknown and reason `CheckConfigNotRun`, and after 5 minutes a new Job replaces the one that gave no answer, and runs the check again. |
@@ -341,11 +341,11 @@ The message names the entry. What runs is left as it is.
 
 Adding, removing or changing a volume or a mount changes the pod template, so it rolls the pods. The operator does not check the volume sources. A missing ConfigMap or Secret keeps the pod from starting.
 
-The [configuration check](#configuration-check), the [routes check](#checking-routes-changes) and the tenant response pages check get the mounted ConfigMap, Secret and projected volumes, read-only. They run as root while `spec.volumes` is set, still with no capabilities. A projected volume is mirrored without its other sources, such as a service account token. The check cannot mount any other volume, such as a `hostPath`, an `emptyDir`, a persistent volume claim or a CSI volume, and a projected volume that lost a source counts as one. While such a volume is mounted, a refusal by Synapse is no verdict, since the missing files may be its cause. **Under the default policy, `IfPossible`, the refused configuration or routes file is then applied with only a `CheckConfigNotRun` warning.** If you mount such a volume, you SHOULD set `spec.configCheck.policy: Required`, which holds it instead. The tenant response pages check does not depend on the policy: pages that never passed stay unused and are checked again later, and pages that passed before stay in use.
+The [configuration check](#configuration-check), the [routes check](#checking-routes-changes) and the tenant response pages check get the ConfigMap, Secret and projected volumes, read-only. They run as root while `spec.volumes` is set, still with no capabilities. A projected volume is mirrored without its other sources, such as a service account token. The check cannot mount any other volume, such as a `hostPath`, an `emptyDir`, a persistent volume claim or a CSI volume, and a projected volume that lost a source counts as one. While such a volume is mounted, a refusal by Synapse is no verdict, since the missing files may be its cause. **Under the default policy, `IfPossible`, the refused configuration or routes file is then applied with only a `CheckConfigNotRun` warning.** If you mount such a volume, you SHOULD set `spec.configCheck.policy: Required`, which holds it instead. The tenant response pages check does not depend on the policy: pages that never passed stay unused and are checked again later, and pages that passed before stay in use.
 
 While the operator refuses `spec.volumes`, the routes and tenant response pages checks mount none of them. If the spec mounts any, a refusal is no verdict either.
 
-A change to the content of a mounted volume does not run the check again. A change to the `SynapseProxy` spec runs a refused configuration check again, even when the configuration is the same.
+A change to the content of a mounted volume does not run a check again. A change to the `SynapseProxy` spec runs a refused configuration check again, even when the configuration is the same. It does not by itself run a refused [routes check](#checking-routes-changes) or tenant pages check again. Each of those runs again after a change to the image, the proxy's configuration, the mounted volumes or their mounts. The routes check also runs again when the routes or the certificate file names change, and the tenant pages check when the pages of that tenant change.
 
 ### Custom response pages
 

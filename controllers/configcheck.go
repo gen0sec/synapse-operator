@@ -401,7 +401,10 @@ func checkMessage(raw string, redact ...string) string {
 			keep = append(keep, line)
 		}
 	}
-	msg := strings.Join(keep, "\n")
+	return clipMessage(strings.Join(keep, "\n"))
+}
+
+func clipMessage(msg string) string {
 	if len(msg) > checkMessageMax {
 		msg = msg[:checkMessageMax]
 		for !utf8.ValidString(msg) {
@@ -542,6 +545,10 @@ func (c *jobChecker) create(ctx context.Context, job *batchv1.Job) (checkResult,
 		return checkResult{}, existing, nil
 	case apierrors.IsForbidden(err):
 		return checkResult{State: checkNotRun, Message: "the operator may not create check Jobs"}, nil, nil
+	case apierrors.IsInvalid(err):
+		// The user's fields can pass the operator and still make no valid
+		// pod. An error here would block everything behind the check.
+		return checkResult{State: checkNotRun, Message: clipMessage("the API server refused the check Job: " + err.Error())}, nil, nil
 	}
 	return checkResult{}, nil, err
 }
