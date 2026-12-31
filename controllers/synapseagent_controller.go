@@ -2,9 +2,6 @@ package controllers
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"path"
 	"slices"
@@ -178,7 +175,7 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 		return o, nil
 	}
 
-	headerSecrets, reason, message, err := resolveOTLPHeaders(ctx, r.Client, agent.Namespace, &agent.Spec)
+	headerSecrets, reason, message, err := resolveOTLPHeaders(ctx, r.Client, agent.Namespace, agentOTLP(&agent.Spec))
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +256,7 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 	// The check comes last before the first write, so that a refused or
 	// pending config leaves the Secret and the DaemonSet as they are.
 	if held, err := r.checkConfig(ctx, agent, o, cfg.RestartHash, apiKey,
-		otlpRedactions(&agent.Spec, headerSecrets), objects[0].(*corev1.Secret).Data); err != nil {
+		otlpRedactions(agentOTLP(&agent.Spec), headerSecrets), objects[0].(*corev1.Secret).Data); err != nil {
 		return nil, err
 	} else if held {
 		return o, nil
@@ -341,44 +338,8 @@ func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapse
 // Unmirrored. The volumes and mounts that are mirrored are part of the key,
 // because they decide what Synapse reads.
 func agentCheckInput(a *synapsev1alpha1.SynapseAgent, restartHash, apiKey string, policy synapsev1alpha1.ConfigCheckPolicy, data map[string][]byte) checkInput {
-	var volumes []corev1.Volume
-	whole := map[string]bool{}   // mirrored as the user wrote it
-	partial := map[string]bool{} // mirrored without some sources
-	for _, v := range a.Spec.Volumes {
-		switch {
-		case v.ConfigMap != nil || v.Secret != nil:
-			volumes = append(volumes, v)
-			whole[v.Name] = true
-		case v.Projected != nil:
-			p := v.Projected.DeepCopy()
-			p.Sources = slices.DeleteFunc(p.Sources, func(src corev1.VolumeProjection) bool {
-				return src.ConfigMap == nil && src.Secret == nil && src.DownwardAPI == nil
-			})
-			if len(p.Sources) == len(v.Projected.Sources) {
-				volumes = append(volumes, v)
-				whole[v.Name] = true
-			} else if len(p.Sources) > 0 {
-				v.Projected = p
-				volumes = append(volumes, v)
-				partial[v.Name] = true
-			}
-		}
-	}
-	var mounts []corev1.VolumeMount
-	var unmirrored []string
-	for _, m := range a.Spec.VolumeMounts {
-		if whole[m.Name] || partial[m.Name] {
-			m.ReadOnly = true
-			mounts = append(mounts, m)
-		}
-	}
-	for _, v := range a.Spec.Volumes {
-		mounted := slices.ContainsFunc(a.Spec.VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == v.Name })
-		if mounted && !whole[v.Name] {
-			unmirrored = append(unmirrored, v.Name)
-		}
-	}
-	configHash := restartHash + "/" + agentMountsHash(volumes, mounts, unmirrored)
+	volumes, mounts, unmirrored := mirrorVolumes(a.Spec.Volumes, a.Spec.VolumeMounts)
+	configHash := restartHash + "/" + checkMountsHash(volumes, mounts, unmirrored)
 	extraEnv := egressIDSEnv(a)
 	// Added only when set, so that the other agents keep their verdict.
 	for _, v := range extraEnv {
@@ -398,20 +359,6 @@ func agentCheckInput(a *synapsev1alpha1.SynapseAgent, restartHash, apiKey string
 		},
 		CompanionVolume: "config", CompanionMountPath: agentConfigDir,
 	}
-}
-
-// agentMountsHash identifies what the check mounts, and what it cannot.
-func agentMountsHash(volumes []corev1.Volume, mounts []corev1.VolumeMount, unmirrored []string) string {
-	raw, err := json.Marshal(struct {
-		Volumes    []corev1.Volume
-		Mounts     []corev1.VolumeMount
-		Unmirrored []string
-	}{volumes, mounts, unmirrored})
-	if err != nil {
-		return "unhashable"
-	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
 }
 
 // clusterIDCondition compares the cluster id the agent reports with the

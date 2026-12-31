@@ -1,0 +1,159 @@
+{
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/component": "proxy",
+      "app.kubernetes.io/instance": "edge",
+      "app.kubernetes.io/managed-by": "synapse-operator",
+      "synapse.gen0sec.com/proxy": "edge"
+    }
+  },
+  "spec": {
+    "volumes": [
+      {
+        "name": "config",
+        "secret": {
+          "secretName": "edge-config-0123456789"
+        }
+      },
+      {
+        "name": "upstreams",
+        "configMap": {
+          "name": "edge-upstreams"
+        }
+      },
+      {
+        "name": "certs",
+        "secret": {
+          "secretName": "edge-certs"
+        }
+      },
+      {
+        "name": "sticky-key",
+        "secret": {
+          "secretName": "edge-sticky-key",
+          "defaultMode": 256
+        }
+      },
+      {
+        "name": "data",
+        "emptyDir": {}
+      }
+    ],
+    "containers": [
+      {
+        "name": "synapse",
+        "image": "example.test/synapse:1.0.0",
+        "args": [
+          "--config",
+          "/etc/synapse/config/config.yaml"
+        ],
+        "ports": [
+          {
+            "name": "https",
+            "containerPort": 443,
+            "protocol": "TCP"
+          },
+          {
+            "name": "http",
+            "containerPort": 80,
+            "protocol": "TCP"
+          }
+        ],
+        "env": [
+          {
+            "name": "SYNAPSE_LOG_FORMAT",
+            "value": "json"
+          },
+          {
+            "name": "SYNAPSE_NODE_IP",
+            "valueFrom": {
+              "fieldRef": {
+                "fieldPath": "status.hostIP"
+              }
+            }
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "config",
+            "readOnly": true,
+            "mountPath": "/etc/synapse/config"
+          },
+          {
+            "name": "upstreams",
+            "readOnly": true,
+            "mountPath": "/etc/synapse/upstreams"
+          },
+          {
+            "name": "certs",
+            "readOnly": true,
+            "mountPath": "/etc/synapse/certs"
+          },
+          {
+            "name": "sticky-key",
+            "readOnly": true,
+            "mountPath": "/etc/synapse/sticky"
+          },
+          {
+            "name": "data",
+            "mountPath": "/var/lib/synapse"
+          }
+        ],
+        "livenessProbe": {
+          "httpGet": {
+            "path": "/",
+            "port": "http"
+          },
+          "periodSeconds": 20
+        },
+        "readinessProbe": {
+          "httpGet": {
+            "path": "/",
+            "port": "http"
+          },
+          "periodSeconds": 10
+        },
+        "startupProbe": {
+          "httpGet": {
+            "path": "/health",
+            "port": "http"
+          },
+          "periodSeconds": 2,
+          "failureThreshold": 180
+        },
+        "lifecycle": {
+          "preStop": {
+            "sleep": {
+              "seconds": 15
+            }
+          }
+        },
+        "securityContext": {
+          "capabilities": {
+            "add": [
+              "SYS_ADMIN",
+              "NET_ADMIN",
+              "BPF",
+              "SYS_RESOURCE"
+            ],
+            "drop": [
+              "ALL"
+            ]
+          },
+          "privileged": true
+        }
+      }
+    ],
+    "terminationGracePeriodSeconds": 45,
+    "serviceAccountName": "edge",
+    "automountServiceAccountToken": false,
+    "securityContext": {
+      "runAsUser": 0,
+      "runAsGroup": 0,
+      "runAsNonRoot": false,
+      "fsGroup": 0
+    },
+    "enableServiceLinks": false
+  }
+}

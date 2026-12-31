@@ -229,16 +229,9 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 	}
 
 	// Owned only while the field is set, like the baseline above.
-	var headers map[string]string
 	otlp := agentOTLP(spec)
-	if otlp != nil {
-		errs = append(errs, checkOwnedConfigKeysIn([]ownedConfigKey{
-			{"telemetry.otlp", "use spec.telemetry.otlp instead, or unset it"},
-		}, raw, specPath.Child("config"))...)
-		var headerErrs field.ErrorList
-		headers, headerErrs = otlpHeaders(otlp, in.OTLPSecrets)
-		errs = append(errs, headerErrs...)
-	}
+	headers, otlpErrs := otlpConfig(otlp, in.OTLPSecrets, raw, specPath)
+	errs = append(errs, otlpErrs...)
 
 	observer := agentObserverSettings(spec.Capture)
 	errs = append(errs, checkObserverConflicts(observer, spec.Capture, raw, specPath)...)
@@ -330,12 +323,7 @@ func RenderAgentConfig(in AgentConfigInput) (AgentConfigOutput, error) {
 	if apiKey != "" {
 		setConfig(cfg, "platform.api_key", apiKey)
 	}
-	if otlp != nil && otlp.Endpoint != "" {
-		setConfig(cfg, "telemetry.otlp.endpoint", otlp.Endpoint)
-	}
-	if len(headers) > 0 {
-		setConfig(cfg, "telemetry.otlp.headers", headers)
-	}
+	setOTLPConfig(cfg, otlp, headers)
 	if id := spec.Platform; id != nil && id.Identity != nil {
 		if id.Identity.Enabled != nil {
 			setConfig(cfg, "platform.identity.enabled", *id.Identity.Enabled)
@@ -585,4 +573,12 @@ func typedSet(c *synapsev1alpha1.AgentCaptureSpec, key string) bool {
 	default:
 		return c.ObservePodVeths != nil
 	}
+}
+
+// agentOTLP is spec.telemetry.otlp, or nil while it is unset.
+func agentOTLP(spec *synapsev1alpha1.SynapseAgentSpec) *synapsev1alpha1.OTLPSpec {
+	if spec.Telemetry == nil {
+		return nil
+	}
+	return spec.Telemetry.OTLP
 }

@@ -136,17 +136,7 @@ func (r *SynapseAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseAgent{}, agentHeaderSecretIndex,
 		func(obj client.Object) []string {
-			otlp := agentOTLP(&obj.(*synapsev1alpha1.SynapseAgent).Spec)
-			if otlp == nil {
-				return nil
-			}
-			var names []string
-			for _, h := range otlp.Headers {
-				if h.ValueFrom != nil {
-					names = append(names, h.ValueFrom.SecretKeyRef.Name)
-				}
-			}
-			return names
+			return otlpHeaderSecretNames(agentOTLP(&obj.(*synapsev1alpha1.SynapseAgent).Spec))
 		})
 	if err != nil {
 		return err
