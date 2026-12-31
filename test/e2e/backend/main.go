@@ -9,10 +9,12 @@
 // sees which of several replicas a sticky session landed on. X-Seen-Forwarded-For
 // holds every X-Forwarded-For value, in order, and X-Seen-Remote the address
 // the connection came from: the client address the proxy resolved is the last
-// of the first, which is how the test reads it.
+// of the first, which is how the test reads it. It takes OTLP/HTTP pushes
+// under /v1/ and gives the headers of the last one at /otlp-headers.
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -47,6 +49,21 @@ func main() {
 		defer mu.Unlock()
 		w.Header().Set("X-Uploads", fmt.Sprint(uploads))
 		w.Write(captured)
+	})
+	// The headers of the last OTLP/HTTP push, for the test that points a
+	// proxy's telemetry here.
+	var otlp http.Header
+	http.HandleFunc("/v1/", func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		otlp = r.Header.Clone()
+	})
+	http.HandleFunc("/otlp-headers", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := json.NewEncoder(w).Encode(otlp); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
 	})
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Backend", name)
