@@ -12,6 +12,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
@@ -656,6 +657,51 @@ func TestProxy_ARefusedCheckJobHoldsTheConfigUnderRequired(t *testing.T) {
 	}
 	if res.RequeueAfter <= 0 || res.RequeueAfter > checkNotRunRetry {
 		t.Errorf("requeue = %s", res.RequeueAfter)
+	}
+}
+
+func TestProxy_ARefusedCheckJobHoldsTheConfigUnderIfPossible(t *testing.T) {
+	e := newProxyEnv(t)
+	p := e.running()
+	deploy := e.deployment()
+	first := e.configSecretName()
+	e.withChecker(real)
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
+		absItemMounted()(s)
+		s.Logging = &synapsev1alpha1.LoggingSpec{Level: "debug"}
+	})
+
+	res, err := e.proxies.Reconcile(e.ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)})
+	if err != nil {
+		t.Errorf("proxy reconcile: %v", err)
+	}
+	if e.deployment().ResourceVersion != deploy.ResourceVersion {
+		t.Error("the Deployment was written although the check Job was refused")
+	}
+	if err := e.k8s.Get(e.ctx, client.ObjectKeyFromObject(p), p); err != nil {
+		t.Fatal(err)
+	}
+	c := wantCondition(t, p, ConditionConfigValid, metav1.ConditionUnknown, ReasonCheckConfigNotRun)
+	if !strings.Contains(c.Message, refusedJobMessage) {
+		t.Errorf("message = %q", c.Message)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > checkNotRunRetry {
+		t.Errorf("requeue = %s", res.RequeueAfter)
+	}
+	if st := p.Status.ConfigCheck; st != nil && st.Result == synapsev1alpha1.ConfigCheckNotRun {
+		t.Errorf("status.configCheck = %+v", st)
+	}
+
+	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.Volumes = []corev1.Volume{rulesConfigMapVolume("rules")}
+	})
+	e.reconcile(p)
+	job := e.onlyCheckJob()
+	e.reconcile(p) // the candidate, which the pod needs
+	e.ran(job, 0, "")
+	e.reconcile(p)
+	if e.configSecretName() == first {
+		t.Error("the corrected config was not applied")
 	}
 }
 

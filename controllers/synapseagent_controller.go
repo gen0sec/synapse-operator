@@ -349,6 +349,7 @@ func agentCheckInput(a *synapsev1alpha1.SynapseAgent, restartHash, apiKey string
 		Owner: a, Kind: "SynapseAgent", Image: a.Spec.Image, APIKey: apiKey, Policy: policy,
 		ConfigHash: configHash, ExtraEnv: extraEnv, Generation: a.Generation,
 		RunAsRoot:        true,
+		HoldRefused:      true,
 		Unmirrored:       unmirrored,
 		ImagePullSecrets: a.Spec.ImagePullSecrets, NodeSelector: agentNodeSelector(&a.Spec),
 		Tolerations: agentTolerations(&a.Spec), Affinity: a.Spec.Affinity,

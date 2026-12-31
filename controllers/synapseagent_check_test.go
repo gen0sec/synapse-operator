@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	kptr "k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
@@ -143,6 +144,54 @@ func TestAgent_RefusedCheckKeepsTheSecretAndTheDaemonSet(t *testing.T) {
 	}
 	if e.daemonSet().ResourceVersion != ds.ResourceVersion {
 		t.Error("the DaemonSet was written on a later reconcile")
+	}
+}
+
+// A check Job the API server refuses says the DaemonSet is most likely refused
+// too, and the Secret is written in place under the running pods.
+func TestAgent_ARefusedCheckJobHoldsTheConfigUnderIfPossible(t *testing.T) {
+	e := newAgentEnv(t)
+	a := e.running()
+	secret, ds := e.configSecret(), e.daemonSet()
+	e.withChecker(real)
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) {
+		withVolumes([]corev1.Volume{absItemVolume()},
+			[]corev1.VolumeMount{{Name: "rules", MountPath: "/etc/synapse/rules"}})(s)
+	})
+	e.level(a, "debug")
+
+	res, err := e.agents.Reconcile(e.ctx, ctrl.Request{NamespacedName: e.key()})
+	if err != nil {
+		t.Errorf("agent reconcile: %v", err)
+	}
+	if e.configSecret().ResourceVersion != secret.ResourceVersion {
+		t.Error("the config Secret was written although the check Job was refused")
+	}
+	if e.daemonSet().ResourceVersion != ds.ResourceVersion {
+		t.Error("the DaemonSet was written")
+	}
+	if err := e.k8s.Get(e.ctx, e.key(), a); err != nil {
+		t.Fatal(err)
+	}
+	c := wantAgentCondition(t, a, ConditionConfigValid, metav1.ConditionUnknown, ReasonCheckConfigNotRun)
+	if !strings.Contains(c.Message, refusedJobMessage) {
+		t.Errorf("message = %q", c.Message)
+	}
+	if res.RequeueAfter != checkNotRunRetry {
+		t.Errorf("requeue = %s", res.RequeueAfter)
+	}
+	if st := a.Status.ConfigCheck; st != nil && st.Result == synapsev1alpha1.ConfigCheckNotRun {
+		t.Errorf("status.configCheck = %+v", st)
+	}
+
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.Volumes = []corev1.Volume{rulesConfigMapVolume("rules")} })
+	e.reconcile(a)
+	job := e.onlyCheckJob()
+	e.reconcile(a) // the candidate, which the pod needs
+	e.ran(job, 0, "")
+	e.reconcile(a)
+	if !strings.Contains(e.config(), "level: debug") {
+		t.Error("the corrected config was not applied")
 	}
 }
 

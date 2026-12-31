@@ -857,6 +857,7 @@ func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapse
 	}
 	policy := checkPolicy(proxy.Spec.ConfigCheck)
 	in := proxyCheckInput(proxy, secretName, hash, apiKey, policy, pages)
+	in.HoldRefused = true
 	if len(proxy.Spec.Volumes)+len(proxy.Spec.VolumeMounts) > 0 {
 		// What a user volume holds can change under an unchanged key.
 		in.Generation = proxy.Generation

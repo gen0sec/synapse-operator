@@ -102,6 +102,9 @@ type checkInput struct {
 	// RetryNotRun has a verdict of NotRun checked again at checkNotRunRetry
 	// under IfPossible too, for a candidate that is held until it passes.
 	RetryNotRun bool
+	// HoldRefused holds the candidate under IfPossible too when the API
+	// server refuses the check Job: the workload is built from the same spec.
+	HoldRefused bool
 
 	// Args are the arguments of the Synapse container.
 	Args []string
@@ -313,6 +316,8 @@ type checkResult struct {
 	// Generation is the one the verdict is about: the generation the
 	// candidate was built from. Zero when it is not known.
 	Generation int64
+	// Refused says the API server refused the check Job.
+	Refused bool
 }
 
 // Checker runs a configuration check. A nil Checker on the reconciler means
@@ -548,7 +553,7 @@ func (c *jobChecker) create(ctx context.Context, job *batchv1.Job) (checkResult,
 	case apierrors.IsInvalid(err):
 		// The user's fields can pass the operator and still make no valid
 		// pod. An error here would block everything behind the check.
-		return checkResult{State: checkNotRun, Message: clipMessage("the API server refused the check Job: " + err.Error())}, nil, nil
+		return checkResult{State: checkNotRun, Refused: true, Message: clipMessage("the API server refused the check Job: " + err.Error())}, nil, nil
 	}
 	return checkResult{}, nil, err
 }
@@ -768,7 +773,8 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 	case checkImagePull:
 		d.Held, d.Reason, d.Message, d.Requeue = true, ReasonCheckImageNotPulled, res.Message, checkPendingRetry
 	case checkNotRun:
-		if policy == synapsev1alpha1.ConfigCheckIfPossible {
+		refused := res.Refused && in.HoldRefused
+		if policy == synapsev1alpha1.ConfigCheckIfPossible && !refused {
 			if in.RetryNotRun {
 				d.Requeue = checkNotRunRetry
 				if prior != nil && prior.Hash == key && prior.Result == synapsev1alpha1.ConfigCheckNotRun {
@@ -781,6 +787,9 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 		}
 		d.Held, d.Reason, d.Requeue = true, ReasonCheckConfigNotRun, checkNotRunRetry
 		d.Message = "the configuration could not be checked, and policy Required holds it: " + res.Message
+		if policy == synapsev1alpha1.ConfigCheckIfPossible {
+			d.Message = "the configuration could not be checked and is held: " + res.Message
+		}
 	default:
 		if in.RetryNotRun && prior != nil && prior.Hash == key && prior.Result == synapsev1alpha1.ConfigCheckNotRun {
 			// The configuration is already applied: only the pages wait.
