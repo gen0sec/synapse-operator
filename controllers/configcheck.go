@@ -50,6 +50,9 @@ const (
 	// checkCandidateAnnotation holds a hash of the candidate's data. The
 	// verdict of a pod that read anything else is no verdict.
 	checkCandidateAnnotation = "synapse.gen0sec.com/check-candidate"
+	// checkPodAnnotation holds a hash of the inputs of the pod that are
+	// outside the key.
+	checkPodAnnotation = "synapse.gen0sec.com/check-pod"
 
 	// checkPatience is how long a check may go without a verdict before it
 	// counts as one that could not run.
@@ -153,6 +156,17 @@ func (in checkInput) Key() string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+// podHash identifies the inputs of the pod that cannot change a verdict. They
+// are outside the key, but a Job that has no verdict yet must follow them.
+func (in checkInput) podHash() string {
+	sum := sha256.New()
+	for _, v := range []any{in.ImagePullSecrets, in.NodeSelector, in.Tolerations, in.Affinity} {
+		part, _ := json.Marshal(v)
+		fmt.Fprintf(sum, "%d:%s\n", len(part), part)
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
 // checkName names the Job and its candidate. A re-check of the same key has
 // its own name: the Job it replaces is still being deleted, with its
 // candidate, when the new one is made.
@@ -199,7 +213,7 @@ func buildCheckJob(in checkInput) (*batchv1.Job, client.Object) {
 	}
 	companion := in.Companion(meta())
 	jobMeta := meta()
-	jobMeta.Annotations = map[string]string{checkKeyAnnotation: in.Key(), checkCandidateAnnotation: companionHash(companion)}
+	jobMeta.Annotations = map[string]string{checkKeyAnnotation: in.Key(), checkCandidateAnnotation: companionHash(companion), checkPodAnnotation: in.podHash()}
 	if in.Generation != 0 {
 		jobMeta.Annotations[checkGenAnnotation] = strconv.FormatInt(in.Generation, 10)
 	}
@@ -360,6 +374,21 @@ func checkVerdict(job *batchv1.Job, pods []corev1.Pod, now time.Time, redact ...
 	return checkResult{State: checkPending}
 }
 
+// checkFinished says whether the check ran to an end. A check that has merely
+// waited longer than checkPatience has not.
+func checkFinished(job *batchv1.Job, pods []corev1.Pod) bool {
+	for _, pod := range pods {
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.State.Terminated != nil {
+				return true
+			}
+		}
+	}
+	return slices.ContainsFunc(job.Status.Conditions, func(c batchv1.JobCondition) bool {
+		return c.Status == corev1.ConditionTrue && (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed)
+	})
+}
+
 // checkMessage keeps the error lines of what Synapse printed, drops the API
 // key and caps the result.
 func checkMessage(raw string, redact ...string) string {
@@ -433,6 +462,15 @@ func (c *jobChecker) Check(ctx context.Context, in checkInput) (checkResult, err
 		}
 	}
 	res := checkVerdict(live, own, c.now(), append([]string{in.APIKey}, in.Redact...)...)
+	undecided := res.State == checkPending || res.State == checkImagePull ||
+		res.State == checkNotRun && !checkFinished(live, own)
+	if undecided && live.Annotations[checkPodAnnotation] != job.Annotations[checkPodAnnotation] {
+		if err := c.remove(ctx, live); err != nil {
+			return checkResult{}, err
+		}
+		res, _, err := c.create(ctx, job)
+		return res, err
+	}
 	switch res.State {
 	case checkPending:
 		// The candidate is made after the Job, from this pass's data. When a
