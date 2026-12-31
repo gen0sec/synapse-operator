@@ -8,6 +8,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -147,18 +148,76 @@ func TestProxy_MissingOTLPHeaderSecret(t *testing.T) {
 	}
 }
 
+func TestProxy_BrokenOTLPHeaderSecretKeepsTheRunningProxy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		data   map[string]string // nil deletes the Secret
+		reason string
+	}{
+		"Secret deleted": {nil, ReasonSecretNotFound},
+		"key removed":    {map[string]string{"other": "x"}, ReasonSecretKeyNotFound},
+		"value emptied":  {map[string]string{"authorization": ""}, ReasonSecretKeyNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newProxyEnv(t)
+			token := e.secret("otlp", map[string]string{"authorization": "Bearer t-1"})
+			p := e.running(proxyOTLP(secretHeader("authorization", "otlp")))
+			before, config := e.configSecretName(), e.mountedConfig()
+			template := e.deployment().Spec.Template
+			secrets := e.configSecrets()
+			set := func(data map[string]string) {
+				change(t, e.k8s, token, func() {
+					token.Data = map[string][]byte{}
+					for k, v := range data {
+						token.Data[k] = []byte(v)
+					}
+				})
+			}
+
+			if tc.data != nil {
+				set(tc.data)
+			} else if err := e.k8s.Delete(e.ctx, token); err != nil {
+				t.Fatal(err)
+			}
+			e.reconcile(p)
+
+			wantCondition(t, p, ConditionConfigValid, metav1.ConditionFalse, tc.reason)
+			if got := e.configSecretName(); got != before {
+				t.Errorf("config Secret %s, want %s", got, before)
+			}
+			if got := e.mountedConfig(); got != config {
+				t.Errorf("the config changed:\n%s", got)
+			}
+			if got := e.configSecrets(); !slices.Equal(got, secrets) {
+				t.Errorf("config Secrets %v, want %v", got, secrets)
+			}
+			if got := e.deployment().Spec.Template; !equality.Semantic.DeepEqual(got, template) {
+				t.Errorf("the pod template changed: %+v", got)
+			}
+
+			if tc.data != nil {
+				set(map[string]string{"authorization": "Bearer t-1"})
+			} else {
+				e.secret("otlp", map[string]string{"authorization": "Bearer t-1"})
+			}
+			e.reconcile(p)
+
+			wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+		})
+	}
+}
+
 // What Synapse says about a refused config may quote the config.
 func TestProxy_RefusedCheckDoesNotRepeatAHeader(t *testing.T) {
 	e := newProxyEnv(t)
-	e.secret("otlp", map[string]string{"authorization": "Bearer t-1\n"})
+	e.secret("otlp", map[string]string{"authorization": "Bearer tok_A1\n"})
 	p := e.running(proxyOTLP(synapsev1alpha1.OTLPHeader{Name: "x-key", Value: "literal-9"}, secretHeader("authorization", "otlp")))
 	events := e.withChecker(real)
 
-	e.refusedWith(p, "error: telemetry: bad headers Bearer t-1 and literal-9\n")
+	e.refusedWith(p, "error: telemetry: bad headers Bearer tok_A1 and literal-9\n")
 
 	c := wantCondition(t, p, ConditionConfigValid, metav1.ConditionFalse, ReasonCheckConfigFailed)
 	wantRedacted(t, append(drain(events), c.Message, jsonOf(t, p.Status)),
-		"bad headers [redacted] and [redacted]", "t-1", "literal-9")
+		"bad headers [redacted] and [redacted]", "tok_A1", "literal-9")
 }
 
 func (e *proxyEnv) refusedWith(p *synapsev1alpha1.SynapseProxy, message string) {
@@ -215,12 +274,12 @@ func (e *proxyEnv) mountedSecrets(p *synapsev1alpha1.SynapseProxy, secrets ...*c
 func (e *proxyEnv) userSecrets() []*corev1.Secret {
 	e.t.Helper()
 	return []*corev1.Secret{
-		e.secret("otlp", map[string]string{"authorization": "Bearer t-1"}),
+		e.secret("otlp", map[string]string{"authorization": "Bearer tok_A1"}),
 		e.secret("creds", map[string]string{"API_KEY": "key-7"}),
 	}
 }
 
-const quotedConfig = "error: bad config: Bearer t-1 with key-7\n"
+const quotedConfig = "error: bad config: Bearer tok_A1 with key-7\n"
 
 func TestRoutesCheck_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
 	e := newProxyEnv(t)
@@ -238,7 +297,7 @@ func TestRoutesCheck_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
 	if p.Status.RoutesCheck == nil || p.Status.RoutesCheck.Result != synapsev1alpha1.ConfigCheckFailed {
 		t.Fatalf("status.routesCheck is %+v", p.Status.RoutesCheck)
 	}
-	wantRedacted(t, append(drain(events), jsonOf(t, p.Status)), "bad config: [redacted] with [redacted]", "t-1", "key-7")
+	wantRedacted(t, append(drain(events), jsonOf(t, p.Status)), "bad config: [redacted] with [redacted]", "tok_A1", "key-7")
 }
 
 func TestTenantStep_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
@@ -256,7 +315,7 @@ func TestTenantStep_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
 	if got := ledger[e.ns+"/tenant"].Result; got != "Failed" {
 		t.Fatalf("the verdict is %q", got)
 	}
-	wantRedacted(t, append(drain(events), jsonOf(t, ledger)), "bad config: [redacted] with [redacted]", "t-1", "key-7")
+	wantRedacted(t, append(drain(events), jsonOf(t, ledger)), "bad config: [redacted] with [redacted]", "tok_A1", "key-7")
 }
 
 func TestProxyConfigRedactions(t *testing.T) {
@@ -290,7 +349,7 @@ func TestProxy_SecretValuesStayInTheConfigSecret(t *testing.T) {
 				APIKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: "creds", Key: "API_KEY"},
 			}
 		})
-	if !strings.Contains(e.mountedConfig(), "Bearer t-1") {
+	if !strings.Contains(e.mountedConfig(), "Bearer tok_A1") {
 		t.Fatalf("the config lacks the header:\n%s", e.mountedConfig())
 	}
 	events := e.withChecker(real)
@@ -314,5 +373,5 @@ func TestProxy_SecretValuesStayInTheConfigSecret(t *testing.T) {
 			said = append(said, string(v))
 		}
 	}
-	wantRedacted(t, said, "bad config: [redacted] with [redacted]", "t-1", "key-7")
+	wantRedacted(t, said, "bad config: [redacted] with [redacted]", "tok_A1", "key-7")
 }
