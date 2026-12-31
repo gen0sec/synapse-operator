@@ -903,3 +903,108 @@ func TestTenantPages_SwitchingOffRemovesTheLedgerAndTheJobs(t *testing.T) {
 func reqFor(p *synapsev1alpha1.SynapseProxy) ctrl.Request {
 	return ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}
 }
+
+type countingChecker struct {
+	state checkState
+	calls int
+}
+
+func (c *countingChecker) Check(context.Context, checkInput) (checkResult, error) {
+	c.calls++
+	return checkResult{State: c.state}, nil
+}
+
+// ledgerRun is one tenant step against c, a minute after the last not-run
+// result of at, so the backoff is still running.
+func (e *proxyEnv) ledgerRun(p *synapsev1alpha1.SynapseProxy, c Checker, at time.Time) *renderModel {
+	e.t.Helper()
+	routes := e.routes.Checker
+	e.routes.Checker = c
+	defer func() { e.routes.Checker = routes }()
+	_, m := e.tenantRunWith(p, e.routes.Recorder, func() time.Time { return at }, "a.example.com=tenant")
+	return m
+}
+
+func TestTenantStep_ANotRunEntryAndItsPodInputs(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	changes := map[string]func(*synapsev1alpha1.SynapseProxySpec){
+		"node selector": func(s *synapsev1alpha1.SynapseProxySpec) { s.NodeSelector = map[string]string{"pool": "edge"} },
+		"pull secret": func(s *synapsev1alpha1.SynapseProxySpec) {
+			s.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
+		},
+	}
+	for _, passedBefore := range []bool{false, true} {
+		setup := func(t *testing.T) (*proxyEnv, *synapsev1alpha1.SynapseProxy, *countingChecker) {
+			e := newProxyEnv(t)
+			p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+			e.tenantCM("tenant", page("<p>one</p>"))
+			c := &countingChecker{state: checkPassed}
+			if passedBefore {
+				e.ledgerRun(p, c, t0)
+				e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.Image = "example.test/synapse:2.0.0" })
+			}
+			c.state, c.calls = checkNotRun, 0
+			e.ledgerRun(p, c, t0)
+			return e, p, c
+		}
+		path := "never passed"
+		if passedBefore {
+			path = "passed before"
+		}
+		for name, change := range changes {
+			t.Run(path+", changed "+name, func(t *testing.T) {
+				e, p, c := setup(t)
+				e.edit(p, change)
+				e.ledgerRun(p, c, t0.Add(time.Minute))
+				if c.calls != 2 {
+					t.Fatalf("checks = %d, want 2: the change did not end the wait", c.calls)
+				}
+				m := e.ledgerRun(p, c, t0.Add(2*time.Minute))
+				if c.calls != 2 {
+					t.Errorf("checks = %d, want 2: the new result has its own wait", c.calls)
+				}
+				if got := len(m.tenantPassed) == 1; got != passedBefore {
+					t.Errorf("pages in use = %v, want %v", got, passedBefore)
+				}
+			})
+		}
+		t.Run(path+", same pod inputs", func(t *testing.T) {
+			e, p, c := setup(t)
+			e.ledgerRun(p, c, t0.Add(time.Minute))
+			if c.calls != 1 {
+				t.Errorf("checks = %d, want 1: the wait was cut short", c.calls)
+			}
+		})
+		t.Run(path+", no recorded pod hash", func(t *testing.T) {
+			e, p, c := setup(t)
+			l := e.ledger(p)
+			entry := l[e.ns+"/tenant"]
+			entry.NotRunPod = ""
+			l[e.ns+"/tenant"] = entry
+			if err := writeTenantLedger(e.ctx, e.k8s, p, l); err != nil {
+				t.Fatal(err)
+			}
+			e.edit(p, changes["node selector"])
+			e.ledgerRun(p, c, t0.Add(time.Minute))
+			if c.calls != 1 {
+				t.Errorf("checks = %d, want 1: an entry without a hash keeps its wait", c.calls)
+			}
+		})
+	}
+}
+
+func TestTenantStep_AVerdictIsNotCheckedAgainForPodInputs(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, state := range []checkState{checkPassed, checkFailed} {
+		e := newProxyEnv(t)
+		p, _ := e.tenantProxy(synapsev1alpha1.ConfigCheckRequired)
+		e.tenantCM("tenant", page("<p>one</p>"))
+		c := &countingChecker{state: state}
+		e.ledgerRun(p, c, t0)
+		e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) { s.NodeSelector = map[string]string{"pool": "edge"} })
+		e.ledgerRun(p, c, t0.Add(time.Minute))
+		if c.calls != 1 {
+			t.Errorf("state %v: checks = %d, want 1", state, c.calls)
+		}
+	}
+}

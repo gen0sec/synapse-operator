@@ -196,10 +196,12 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 			continue
 		}
 		ci := s.checkInput(ts, in)
-		key := ci.Key()
+		key, pod := ci.Key(), ci.podHash()
+		// An entry without a pod hash keeps its wait.
+		samePod := entry.NotRunPod == "" || entry.NotRunPod == pod
 		if entry.Result == tenantNotRun && entry.Key == key {
 			at, err := time.Parse(time.RFC3339, entry.NotRunAt)
-			if wait := checkNotRunRetry - s.clock().Sub(at); err == nil && wait > 0 {
+			if wait := checkNotRunRetry - s.clock().Sub(at); samePod && err == nil && wait > 0 {
 				next[id] = entry
 				s.want(wait)
 				continue
@@ -208,13 +210,13 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 		}
 		if entry.Result == tenantPassed && entry.NotRunKey == key && entry.Key != key {
 			at, err := time.Parse(time.RFC3339, entry.NotRunAt)
-			if wait := checkNotRunRetry - s.clock().Sub(at); err == nil && wait > 0 {
+			if wait := checkNotRunRetry - s.clock().Sub(at); samePod && err == nil && wait > 0 {
 				next[id] = entry
 				s.admit(m, ts, hosts[k], entry)
 				s.want(wait)
 				continue
 			}
-			entry.NotRunKey, entry.NotRunAt = "", ""
+			entry.NotRunKey, entry.NotRunAt, entry.NotRunPod = "", "", ""
 		}
 		if entry.Result != "" && entry.Key == key {
 			next[id] = entry
@@ -245,9 +247,9 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 			at := s.clock().UTC().Format(time.RFC3339)
 			stays := entry.Result == tenantPassed
 			if stays {
-				entry.NotRunKey, entry.NotRunAt = key, at
+				entry.NotRunKey, entry.NotRunAt, entry.NotRunPod = key, at, pod
 			} else {
-				entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantNotRun, NotRunAt: at}
+				entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantNotRun, NotRunAt: at, NotRunPod: pod}
 			}
 			s.want(checkNotRunRetry)
 			s.warn(&cm, ReasonCheckConfigNotRun, "the pages of ConfigMap %s could not be checked yet; see the events of SynapseProxy %s", id, s.proxy.Name)
