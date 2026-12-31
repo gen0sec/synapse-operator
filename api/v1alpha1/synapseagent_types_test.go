@@ -431,7 +431,7 @@ func otlpSecretHeader(name string) v1alpha1.OTLPHeader {
 
 func withOTLP(endpoint string, headers ...v1alpha1.OTLPHeader) func(*v1alpha1.SynapseAgent) {
 	return func(a *v1alpha1.SynapseAgent) {
-		a.Spec.Telemetry = &v1alpha1.AgentTelemetrySpec{OTLP: &v1alpha1.AgentOTLPSpec{Endpoint: endpoint, Headers: headers}}
+		a.Spec.Telemetry = &v1alpha1.AgentTelemetrySpec{OTLP: &v1alpha1.OTLPSpec{Endpoint: endpoint, Headers: headers}}
 	}
 }
 

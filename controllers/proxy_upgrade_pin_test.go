@@ -94,7 +94,7 @@ func TestPin_AgentCheckWithVolumesAndOTLP(t *testing.T) {
 			{Name: "rules", MountPath: "/etc/synapse/rules"},
 			{Name: "run", MountPath: "/run/synapse"},
 		}))
-	a.Spec.Telemetry = &synapsev1alpha1.AgentTelemetrySpec{OTLP: &synapsev1alpha1.AgentOTLPSpec{
+	a.Spec.Telemetry = &synapsev1alpha1.AgentTelemetrySpec{OTLP: &synapsev1alpha1.OTLPSpec{
 		Endpoint: "https://collector.example.test",
 		Headers: []synapsev1alpha1.OTLPHeader{
 			{Name: "X-Team", Value: "edge"},

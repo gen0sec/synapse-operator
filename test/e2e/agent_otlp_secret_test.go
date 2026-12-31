@@ -35,7 +35,7 @@ func TestAgentOTLPHeaderFromSecret(t *testing.T) {
 	}
 	c.create(t, token)
 	c.newAgent(t, name, func(s *synapsev1alpha1.SynapseAgentSpec) {
-		s.Telemetry = &synapsev1alpha1.AgentTelemetrySpec{OTLP: &synapsev1alpha1.AgentOTLPSpec{
+		s.Telemetry = &synapsev1alpha1.AgentTelemetrySpec{OTLP: &synapsev1alpha1.OTLPSpec{
 			Endpoint: endpoint,
 			Headers: []synapsev1alpha1.OTLPHeader{{
 				Name: "authorization",
