@@ -323,12 +323,16 @@ func TestProxyConfigRedactions(t *testing.T) {
 		config string
 		want   []string
 	}{
-		"nothing secret":      {"proxy:\n  h2c: true\n", nil},
-		"not a config":        {"\t", nil},
-		"the API key":         {"platform:\n  api_key: k-1\n", []string{"k-1"}},
-		"every header":        {"telemetry:\n  otlp:\n    headers:\n      a: v-1\n      b: v-2\n", []string{"v-1", "v-2"}},
-		"both":                {"platform:\n  api_key: k-1\ntelemetry:\n  otlp:\n    headers:\n      a: v-1\n", []string{"k-1", "v-1"}},
-		"values that are not": {"platform:\n  api_key: \"\"\ntelemetry:\n  otlp:\n    headers:\n      a: null\n", nil},
+		"nothing secret":         {"proxy:\n  h2c: true\n", nil},
+		"not a config":           {"\t", nil},
+		"the API key":            {"platform:\n  api_key: k-1\n", []string{"k-1"}},
+		"every header":           {"telemetry:\n  otlp:\n    headers:\n      a: v-1\n      b: v-2\n", []string{"v-1", "v-2"}},
+		"both":                   {"platform:\n  api_key: k-1\ntelemetry:\n  otlp:\n    headers:\n      a: v-1\n", []string{"k-1", "v-1"}},
+		"values that are not":    {"platform:\n  api_key: \"\"\ntelemetry:\n  otlp:\n    headers:\n      a: null\n", nil},
+		"telemetry that is text": {"platform:\n  api_key: k-1\ntelemetry: x\n", []string{"k-1"}},
+		"otlp that is text":      {"platform:\n  api_key: k-1\ntelemetry:\n  otlp: x\n", []string{"k-1"}},
+		"headers that are text":  {"platform:\n  api_key: k-1\ntelemetry:\n  otlp:\n    headers: x\n", []string{"k-1"}},
+		"platform that is text":  {"platform: x\ntelemetry:\n  otlp:\n    headers:\n      a: v-1\n", []string{"v-1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := proxyConfigRedactions([]byte(tc.config))

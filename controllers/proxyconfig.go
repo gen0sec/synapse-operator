@@ -691,25 +691,19 @@ func proxyOTLPSpec(spec *synapsev1alpha1.SynapseProxySpec) *synapsev1alpha1.OTLP
 // the API key and the OTLP header values. Reading them from the config that a
 // check mounts still works once the user's Secret is deleted or rotated.
 func proxyConfigRedactions(configYAML []byte) []string {
-	var cfg struct {
-		Platform struct {
-			APIKey string `json:"api_key"`
-		} `json:"platform"`
-		Telemetry struct {
-			OTLP struct {
-				Headers map[string]any `json:"headers"`
-			} `json:"otlp"`
-		} `json:"telemetry"`
-	}
+	// Much of this is whatever spec.config says. Decoding into typed fields
+	// would lose every value over one node of another type.
+	var cfg map[string]any
 	if err := yaml.Unmarshal(configYAML, &cfg); err != nil {
 		return nil
 	}
 	var values []string
-	if cfg.Platform.APIKey != "" {
-		values = append(values, cfg.Platform.APIKey)
+	if key, ok := nestedMap(cfg, "platform")["api_key"].(string); ok && key != "" {
+		values = append(values, key)
 	}
-	for _, name := range slices.Sorted(maps.Keys(cfg.Telemetry.OTLP.Headers)) {
-		if v, ok := cfg.Telemetry.OTLP.Headers[name].(string); ok && v != "" {
+	headers := nestedMap(cfg, "telemetry", "otlp", "headers")
+	for _, name := range slices.Sorted(maps.Keys(headers)) {
+		if v, ok := headers[name].(string); ok && v != "" {
 			values = append(values, v)
 		}
 	}
