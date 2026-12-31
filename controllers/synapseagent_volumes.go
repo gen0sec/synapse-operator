@@ -6,7 +6,7 @@ import (
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
 )
 
-// ReasonInvalidVolumes is the ConfigValid reason of an agent whose
+// ReasonInvalidVolumes is the ConfigValid reason of an agent or a proxy whose
 // spec.volumes or spec.volumeMounts break a rule.
 const ReasonInvalidVolumes = "InvalidVolumes"
 

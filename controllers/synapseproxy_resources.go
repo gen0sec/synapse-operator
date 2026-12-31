@@ -201,13 +201,13 @@ func buildProxyDeployment(p *synapsev1alpha1.SynapseProxy, configSecret string) 
 		},
 		// Whole directories, never a subPath: a subPath mount is not
 		// refreshed, so routes and certificates would never change.
-		VolumeMounts: []corev1.VolumeMount{
+		VolumeMounts: append([]corev1.VolumeMount{
 			{Name: "config", MountPath: proxyConfigDir, ReadOnly: true},
 			{Name: "upstreams", MountPath: path.Dir(proxyUpstreamsFile), ReadOnly: true},
 			{Name: "certs", MountPath: proxyCertsDir, ReadOnly: true},
 			{Name: "sticky-key", MountPath: proxyStickyDir, ReadOnly: true},
 			{Name: "data", MountPath: proxyDataDir},
-		},
+		}, spec.VolumeMounts...),
 	}
 
 	meta := proxyObjectMeta(p, p.Name)
@@ -240,7 +240,7 @@ func buildProxyDeployment(p *synapsev1alpha1.SynapseProxy, configSecret string) 
 						FSGroup:      kptr.To(int64(0)),
 					},
 					Containers: []corev1.Container{container},
-					Volumes: []corev1.Volume{
+					Volumes: append([]corev1.Volume{
 						{Name: "config", VolumeSource: corev1.VolumeSource{
 							Secret: &corev1.SecretVolumeSource{SecretName: configSecret},
 						}},
@@ -256,7 +256,7 @@ func buildProxyDeployment(p *synapsev1alpha1.SynapseProxy, configSecret string) 
 							Secret: &corev1.SecretVolumeSource{SecretName: proxyStickyKeyName(p), DefaultMode: kptr.To(int32(0o400))},
 						}},
 						{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-					},
+					}, spec.Volumes...),
 				},
 			},
 		},

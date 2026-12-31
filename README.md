@@ -277,7 +277,7 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
 
 ### Configuration check
 
-Before a configuration reaches the Deployment, the operator runs the proxy's own image with `synapse --check-config` against it, in a Job. The Job mounts the same rendered configuration as the workload, API key included, and an empty routes file. It has no certificates, no sticky-session key and no data directory. It runs as a non-root user with a read-only root filesystem and no capabilities. The image MUST be Synapse 0.8.9 or newer; an older one has no such flag, and the check cannot run.
+Before a configuration reaches the Deployment, the operator runs the proxy's own image with `synapse --check-config` against it, in a Job. The Job mounts the same rendered configuration as the workload, API key included, and an empty routes file. It has no certificates, no sticky-session key and no data directory. It runs as a non-root user with a read-only root filesystem and no capabilities. With `spec.volumes` set it runs as root, as the proxy does, and also gets [some of those volumes](#extra-proxy-volumes). The image MUST be Synapse 0.8.9 or newer; an older one has no such flag, and the check cannot run.
 
 `spec.configCheck.policy` says what to do when the check gives no answer:
 
@@ -310,6 +310,40 @@ By default a change to an Ingress or Gateway is written to `<name>-upstreams` wi
 - **No per-object Warnings yet.** A refusal is reported on the `SynapseProxy`, not on the Ingress or Gateway that caused it.
 
 `RoutesValid` appears on the `SynapseProxy` only while `spec.configCheck.routes` is set and a verdict is recorded in `status.routesCheck`. It is `True` (`RoutesChecked`) after a pass, `False` (`CheckConfigFailed`) for a refusal and `Unknown` for a change applied without a check (`CheckConfigNotRun`) or held without a verdict. A pass, or an unknown verdict from a check that could not run, stays while the routes it is about are the ones that run. A write without any check clears the condition. It goes when another change is checked or the opt-in is removed.
+
+### Extra proxy volumes
+
+`spec.volumes` and `spec.volumeMounts` add volumes to the proxy pod. The volumes follow the operator's own in the pod. The mounts go into the Synapse container, in spec order. Each list takes at most 16 entries. Volumes are keyed by `name` and mounts by `mountPath`, so one volume MAY be mounted at several paths, and two mounts on one path are refused when you create the resource.
+
+```yaml
+spec:
+  volumes:
+    - name: rules
+      configMap:
+        name: my-rules
+  volumeMounts:
+    - name: rules
+      mountPath: /etc/synapse/rules
+      readOnly: true
+```
+
+A `hostPath` mount gives the proxy pod access to the node's files. The pod is privileged and runs as root, so whoever may create or change a `SynapseProxy` can read and change what the mount holds.
+
+The operator refuses the spec with `ConfigValid=False`, reason `InvalidVolumes`, when:
+
+- a volume name is not a DNS label, or a volume sets no source or more than one;
+- a volume is named `config`, `upstreams`, `certs`, `sticky-key`, `data` or `cert-names`, which the operator uses;
+- a mount names a volume that `spec.volumes` does not hold;
+- a mount path is not absolute, or equals, contains or lies inside `/etc/synapse/config`, `/etc/synapse/upstreams`, `/etc/synapse/certs`, `/etc/synapse/sticky` or `/var/lib/synapse`;
+- a mount sets `subPath` or `subPathExpr`. Kubelet does not refresh such a mount.
+
+The message names the entry. What runs is left as it is.
+
+Adding, removing or changing a volume or a mount changes the pod template, so it rolls the pods. The operator does not check the volume sources. A missing ConfigMap or Secret keeps the pod from starting.
+
+The [configuration check](#configuration-check) and the [routes check](#checking-routes-changes) get the mounted ConfigMap, Secret and projected volumes, read-only. They run as root while `spec.volumes` is set, still with no capabilities. A projected volume is mirrored without its other sources, such as a service account token. The check cannot mount any other volume, such as a `hostPath`, an `emptyDir`, a persistent volume claim or a CSI volume, and a projected volume that lost a source counts as one. While such a volume is mounted, a refusal by Synapse is no verdict, since the missing files may be its cause. **Under the default policy, `IfPossible`, the refused configuration or routes file is then applied with only a `CheckConfigNotRun` warning.** If you mount such a volume, you SHOULD set `spec.configCheck.policy: Required`, which holds it instead.
+
+A change to the content of a mounted volume does not run the check again. A change to the `SynapseProxy` spec runs a refused configuration check again, even when the configuration is the same.
 
 ### Custom response pages
 

@@ -265,6 +265,20 @@ type SynapseProxySpec struct {
 	Config *runtime.RawExtension `json:"config,omitempty"`
 
 	TagSelectors `json:",inline"`
+
+	// Volumes are added to the proxy pod after the operator's own.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	Volumes []corev1.Volume `json:"volumes,omitempty"`
+
+	// VolumeMounts mount spec.volumes in the Synapse container.
+	// +optional
+	// +listType=map
+	// +listMapKey=mountPath
+	// +kubebuilder:validation:MaxItems=16
+	VolumeMounts []corev1.VolumeMount `json:"volumeMounts,omitempty"`
 }
 
 // ProxyServiceSpec describes the Service in front of the proxy.
