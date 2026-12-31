@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,10 +16,14 @@ import (
 // differs rolls the pods, and a check key or Job that differs checks the
 // config again.
 
+// The pins have their own flag: regenerating another golden must not rewrite
+// them.
+var updatePins = flag.Bool("update-pins", false, "rewrite the files under testdata/pins from the current output")
+
 func wantPin(t *testing.T, name string, got []byte) {
 	t.Helper()
 	path := filepath.Join("testdata", "pins", name)
-	if *updateGolden {
+	if *updatePins {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -28,7 +33,7 @@ func wantPin(t *testing.T, name string, got []byte) {
 	}
 	want, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("%v (run with -update-golden to create it)", err)
+		t.Fatalf("%v (run with -update-pins to create it)", err)
 	}
 	if string(got) != string(want) {
 		t.Errorf("output differs from %s\n--- got ---\n%s--- want ---\n%s", path, got, want)
@@ -67,6 +72,20 @@ func TestPin_ProxyRoutesCheck(t *testing.T) {
 			Sticky:    true,
 			CertNames: []string{"example.test.crt", "example.test.key"},
 		}))
+}
+
+func TestPin_ProxyTenantPagesCheck(t *testing.T) {
+	ts := &tenantSet{
+		Namespace: "apps", Name: "tenant", ID: "apps-tenant", Hash: "fedcba9876543210",
+		Set: &responsePageSet{
+			Sets: []responsePageSetDef{{Name: "apps-tenant", Pages: []responsePageDef{
+				{Name: "deny", Text: "page.set.apps-tenant.deny.txt"},
+			}}},
+			Files: map[string][]byte{"page.set.apps-tenant.deny.txt": []byte("denied")},
+		},
+	}
+	in := &tenantInputs{secretName: "edge-config-0123456789"}
+	wantCheckPin(t, "proxy-tenant-check.json", (&tenantStep{proxy: edgeProxy()}).checkInput(ts, in))
 }
 
 func pinAgentCheck(t *testing.T, name string, a *synapsev1alpha1.SynapseAgent, secrets map[string]string) {

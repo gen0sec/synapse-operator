@@ -114,6 +114,32 @@ func hasEvent(events []string, want string) bool {
 
 func real() time.Time { return time.Now() }
 
+// recordingChecker passes every check and keeps what it was asked.
+type recordingChecker struct{ inputs []checkInput }
+
+func (c *recordingChecker) Check(_ context.Context, in checkInput) (checkResult, error) {
+	c.inputs = append(c.inputs, in)
+	return checkResult{State: checkPassed}, nil
+}
+
+// A Generation would check a refused config again on every spec change. The
+// pins cannot see it: it would be set after proxyCheckInput returns.
+func TestProxy_CheckWithoutUserVolumesHasNoGeneration(t *testing.T) {
+	e := newProxyEnv(t)
+	checker := &recordingChecker{}
+	e.proxies.Checker = checker
+	p := e.running()
+
+	if p.Generation == 0 || len(checker.inputs) == 0 {
+		t.Fatalf("setup: generation %d, %d checks", p.Generation, len(checker.inputs))
+	}
+	for _, in := range checker.inputs {
+		if in.Generation != 0 {
+			t.Errorf("checked with Generation %d, want 0", in.Generation)
+		}
+	}
+}
+
 func TestProxy_RefusedCheckLeavesTheRunningProxyAlone(t *testing.T) {
 	e := newProxyEnv(t)
 	p := e.running()
