@@ -266,6 +266,11 @@ type SynapseProxySpec struct {
 
 	TagSelectors `json:",inline"`
 
+	// Telemetry configures what the proxy exports about itself.
+	//
+	// +optional
+	Telemetry *ProxyTelemetrySpec `json:"telemetry,omitempty"`
+
 	// Volumes are added to the proxy pod after the operator's own.
 	// +optional
 	// +listType=map
@@ -279,6 +284,15 @@ type SynapseProxySpec struct {
 	// +listMapKey=mountPath
 	// +kubebuilder:validation:MaxItems=16
 	VolumeMounts []corev1.VolumeMount `json:"volumeMounts,omitempty"`
+}
+
+// ProxyTelemetrySpec configures what the proxy exports about itself.
+type ProxyTelemetrySpec struct {
+	// OTLP sets where the proxy sends its telemetry. While it is set the
+	// operator owns telemetry.otlp, and spec.config may not set it.
+	//
+	// +optional
+	OTLP *OTLPSpec `json:"otlp,omitempty"`
 }
 
 // ProxyServiceSpec describes the Service in front of the proxy.

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -67,6 +68,8 @@ type ProxyConfigInput struct {
 	// files of spec.snippet, in run order, that the controller copied into
 	// the config Secret. A phase that is set needs at least one.
 	AccessSnippetFiles, FlowSnippetFiles []string
+	// OTLPSecrets are the header values read from Secrets, by header name.
+	OTLPSecrets map[string]string
 }
 
 // ProxyConfigOutput is a rendered config.yaml. It can carry the platform API
@@ -145,6 +148,9 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 
 	errs := checkOwnedConfigKeys(raw, specPath.Child("config"))
 	errs = append(errs, checkProxySnippetKeys(in, raw, specPath)...)
+	otlp := proxyOTLPSpec(spec)
+	headers, otlpErrs := otlpConfig(otlp, in.OTLPSecrets, raw, specPath)
+	errs = append(errs, otlpErrs...)
 	for i, entry := range spec.TrustedProxies {
 		if !isAddressOrPrefix(entry) {
 			errs = append(errs, field.Invalid(specPath.Child("trustedProxies").Index(i), entry, "must be an IP address or a CIDR"))
@@ -329,6 +335,7 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 			}
 		}
 	}
+	setOTLPConfig(cfg, otlp, headers)
 	if apiKey != "" {
 		setConfig(cfg, "platform.api_key", apiKey)
 	}
@@ -671,4 +678,34 @@ func parseSampleRate(s string) (float64, string) {
 		return 0, "must be between 0 and 1"
 	}
 	return rate, ""
+}
+
+func proxyOTLPSpec(spec *synapsev1alpha1.SynapseProxySpec) *synapsev1alpha1.OTLPSpec {
+	if spec.Telemetry == nil {
+		return nil
+	}
+	return spec.Telemetry.OTLP
+}
+
+// proxyConfigRedactions returns the secret values of a rendered config.yaml:
+// the API key and the OTLP header values. Reading them from the config that a
+// check mounts still works once the user's Secret is deleted or rotated.
+func proxyConfigRedactions(configYAML []byte) []string {
+	// Much of this is whatever spec.config says. Decoding into typed fields
+	// would lose every value over one node of another type.
+	var cfg map[string]any
+	if err := yaml.Unmarshal(configYAML, &cfg); err != nil {
+		return nil
+	}
+	var values []string
+	if key, ok := nestedMap(cfg, "platform")["api_key"].(string); ok && key != "" {
+		values = append(values, key)
+	}
+	headers := nestedMap(cfg, "telemetry", "otlp", "headers")
+	for _, name := range slices.Sorted(maps.Keys(headers)) {
+		if v, ok := headers[name].(string); ok && v != "" {
+			values = append(values, v)
+		}
+	}
+	return values
 }
