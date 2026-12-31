@@ -11,6 +11,7 @@
 // the connection came from: the client address the proxy resolved is the last
 // of the first, which is how the test reads it. It takes OTLP/HTTP pushes
 // under /v1/ and gives the headers of the last one at /otlp-headers.
+// /siteverify stands in for a captcha provider.
 package main
 
 import (
@@ -64,6 +65,24 @@ func main() {
 		if err := json.NewEncoder(w).Encode(otlp); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
+	})
+	// A captcha provider's siteverify: a POST is kept and accepted, a GET
+	// gives back the form last posted.
+	var siteverify []byte
+	http.HandleFunc("/siteverify", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method != http.MethodPost {
+			w.Write(siteverify)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "want a form", http.StatusBadRequest)
+			return
+		}
+		siteverify = []byte(r.PostForm.Encode())
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"success":true}`)
 	})
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Backend", name)

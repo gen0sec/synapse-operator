@@ -70,6 +70,8 @@ type ProxyConfigInput struct {
 	AccessSnippetFiles, FlowSnippetFiles []string
 	// OTLPSecrets are the header values read from Secrets, by header name.
 	OTLPSecrets map[string]string
+	// CaptchaSecrets are the values of spec.captcha read from Secrets.
+	CaptchaSecrets ProxyCaptchaSecrets
 }
 
 // ProxyConfigOutput is a rendered config.yaml. It can carry the platform API
@@ -151,6 +153,8 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 	otlp := proxyOTLPSpec(spec)
 	headers, otlpErrs := otlpConfig(otlp, in.OTLPSecrets, raw, specPath)
 	errs = append(errs, otlpErrs...)
+	captcha, captchaErrs := captchaConfig(spec.Captcha, in.CaptchaSecrets, raw, specPath)
+	errs = append(errs, captchaErrs...)
 	for i, entry := range spec.TrustedProxies {
 		if !isAddressOrPrefix(entry) {
 			errs = append(errs, field.Invalid(specPath.Child("trustedProxies").Index(i), entry, "must be an IP address or a CIDR"))
@@ -336,6 +340,7 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		}
 	}
 	setOTLPConfig(cfg, otlp, headers)
+	setCaptchaConfig(cfg, spec.Captcha, captcha)
 	if apiKey != "" {
 		setConfig(cfg, "platform.api_key", apiKey)
 	}
@@ -688,7 +693,7 @@ func proxyOTLPSpec(spec *synapsev1alpha1.SynapseProxySpec) *synapsev1alpha1.OTLP
 }
 
 // proxyConfigRedactions returns the secret values of a rendered config.yaml:
-// the API key and the OTLP header values. Reading them from the config that a
+// the API key, the OTLP header values and the captcha keys. Reading them from the config that a
 // check mounts still works once the user's Secret is deleted or rotated.
 func proxyConfigRedactions(configYAML []byte) []string {
 	// Much of this is whatever spec.config says. Decoding into typed fields
@@ -704,6 +709,12 @@ func proxyConfigRedactions(configYAML []byte) []string {
 	headers := nestedMap(cfg, "telemetry", "otlp", "headers")
 	for _, name := range slices.Sorted(maps.Keys(headers)) {
 		if v, ok := headers[name].(string); ok && v != "" {
+			values = append(values, v)
+		}
+	}
+	captcha := nestedMap(cfg, "proxy", "captcha")
+	for _, key := range []string{"jwt_secret", "secret_key", "site_key"} {
+		if v, ok := captcha[key].(string); ok && v != "" {
 			values = append(values, v)
 		}
 	}

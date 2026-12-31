@@ -271,6 +271,14 @@ type SynapseProxySpec struct {
 	// +optional
 	Telemetry *ProxyTelemetrySpec `json:"telemetry,omitempty"`
 
+	// Captcha sets the provider and the keys of the captcha challenge. While
+	// it is set the operator owns proxy.captcha.enabled, provider, site_key,
+	// secret_key, jwt_secret, secret_key_file and jwt_secret_file, and
+	// spec.config may not set them.
+	//
+	// +optional
+	Captcha *ProxyCaptchaSpec `json:"captcha,omitempty"`
+
 	// Volumes are added to the proxy pod after the operator's own.
 	// +optional
 	// +listType=map
@@ -293,6 +301,39 @@ type ProxyTelemetrySpec struct {
 	//
 	// +optional
 	OTLP *OTLPSpec `json:"otlp,omitempty"`
+}
+
+// ProxyCaptchaSpec configures the captcha challenge. Synapse needs the site
+// key, the secret key and the JWT secret: without one of them it runs without
+// captcha.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.siteKey) != has(self.siteKeySecretRef)",message="exactly one of siteKey and siteKeySecretRef must be set"
+type ProxyCaptchaSpec struct {
+	// Provider is the captcha service that issued the keys. It has no
+	// default: Synapse falls back to hcaptcha for a name it does not know.
+	//
+	// +kubebuilder:validation:Enum=hcaptcha;recaptcha;turnstile;prosopo
+	Provider string `json:"provider"`
+
+	// SiteKey is the provider's public key, which every challenge page shows.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	SiteKey string `json:"siteKey,omitempty"`
+
+	// SiteKeySecretRef reads the site key from a Secret instead.
+	//
+	// +optional
+	SiteKeySecretRef *SecretKeyReference `json:"siteKeySecretRef,omitempty"`
+
+	// SecretKeySecretRef is the provider's secret key, which verifies an
+	// answer.
+	SecretKeySecretRef SecretKeyReference `json:"secretKeySecretRef"`
+
+	// JWTSecretSecretRef is the secret that signs the token of a visitor who
+	// solved the captcha. It MUST be at least 32 characters.
+	JWTSecretSecretRef SecretKeyReference `json:"jwtSecretSecretRef"`
 }
 
 // ProxyServiceSpec describes the Service in front of the proxy.

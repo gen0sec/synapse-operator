@@ -987,6 +987,87 @@ spec:
                         x-kubernetes-list-type: atomic
                     type: object
                 type: object
+              captcha:
+                description: |-
+                  Captcha sets the provider and the keys of the captcha challenge. While
+                  it is set the operator owns proxy.captcha.enabled, provider, site_key,
+                  secret_key, jwt_secret, secret_key_file and jwt_secret_file, and
+                  spec.config may not set them.
+                properties:
+                  jwtSecretSecretRef:
+                    description: |-
+                      JWTSecretSecretRef is the secret that signs the token of a visitor who
+                      solved the captcha. It MUST be at least 32 characters.
+                    properties:
+                      key:
+                        description: Key is the key within the Secret.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name is the name of the Secret.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  provider:
+                    description: |-
+                      Provider is the captcha service that issued the keys. It has no
+                      default: Synapse falls back to hcaptcha for a name it does not know.
+                    enum:
+                    - hcaptcha
+                    - recaptcha
+                    - turnstile
+                    - prosopo
+                    type: string
+                  secretKeySecretRef:
+                    description: |-
+                      SecretKeySecretRef is the provider's secret key, which verifies an
+                      answer.
+                    properties:
+                      key:
+                        description: Key is the key within the Secret.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name is the name of the Secret.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  siteKey:
+                    description: SiteKey is the provider's public key, which every
+                      challenge page shows.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                  siteKeySecretRef:
+                    description: SiteKeySecretRef reads the site key from a Secret
+                      instead.
+                    properties:
+                      key:
+                        description: Key is the key within the Secret.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name is the name of the Secret.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                required:
+                - jwtSecretSecretRef
+                - provider
+                - secretKeySecretRef
+                type: object
+                x-kubernetes-validations:
+                - message: exactly one of siteKey and siteKeySecretRef must be set
+                  rule: has(self.siteKey) != has(self.siteKeySecretRef)
               clientIPHeader:
                 description: |-
                   ClientIPHeader names a request header that carries the client's address
