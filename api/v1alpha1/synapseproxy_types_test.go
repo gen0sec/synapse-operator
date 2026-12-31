@@ -1186,3 +1186,82 @@ func TestSynapseProxy_RejectsOTLPHeaders(t *testing.T) {
 		})
 	}
 }
+
+func withCaptcha(mutate ...func(*v1alpha1.ProxyCaptchaSpec)) func(*v1alpha1.SynapseProxy) {
+	return func(p *v1alpha1.SynapseProxy) {
+		c := &v1alpha1.ProxyCaptchaSpec{
+			Provider:           "turnstile",
+			SiteKey:            "site-key",
+			SecretKeySecretRef: v1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
+			JWTSecretSecretRef: v1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
+		}
+		for _, m := range mutate {
+			m(c)
+		}
+		p.Spec.Captcha = c
+	}
+}
+
+func siteKeyFromSecret(c *v1alpha1.ProxyCaptchaSpec) {
+	c.SiteKey, c.SiteKeySecretRef = "", &v1alpha1.SecretKeyReference{Name: "captcha", Key: "site"}
+}
+
+func TestSynapseProxy_AcceptsCaptcha(t *testing.T) {
+	for name, mutate := range map[string]func(*v1alpha1.SynapseProxy){
+		"an inline site key":     withCaptcha(),
+		"a site key in a Secret": withCaptcha(siteKeyFromSecret),
+		"hcaptcha":               withCaptcha(func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "hcaptcha" }),
+		"recaptcha":              withCaptcha(func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "recaptcha" }),
+		"prosopo":                withCaptcha(func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "prosopo" }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			mutate(p)
+			mustCreate(t, p)
+			if p.Spec.Captcha == nil || p.Spec.Captcha.JWTSecretSecretRef.Key != "jwt" {
+				t.Errorf("spec.captcha is %+v", p.Spec.Captcha)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_RejectsCaptcha(t *testing.T) {
+	const oneSiteKey = "exactly one of siteKey and siteKeySecretRef"
+	cases := map[string]struct {
+		mutate func(*v1alpha1.ProxyCaptchaSpec)
+		want   string
+	}{
+		"both site keys": {func(c *v1alpha1.ProxyCaptchaSpec) {
+			c.SiteKeySecretRef = &v1alpha1.SecretKeyReference{Name: "captcha", Key: "site"}
+		}, oneSiteKey},
+		"no site key": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SiteKey = "" }, oneSiteKey},
+		"a long site key": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SiteKey = strings.Repeat("k", 257) },
+			"spec.captcha.siteKey"},
+		"no provider":         {func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "" }, "spec.captcha.provider"},
+		"an unknown provider": {func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "friendlycaptcha" }, "spec.captcha.provider"},
+		"a provider in capitals": {func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "Turnstile" },
+			"spec.captcha.provider"},
+		"a secret key ref without a key": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef.Key = "" },
+			"spec.captcha.secretKeySecretRef.key"},
+		"a jwt ref without a name": {func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef.Name = "" },
+			"spec.captcha.jwtSecretSecretRef.name"},
+		"a site key ref without a key": {func(c *v1alpha1.ProxyCaptchaSpec) {
+			siteKeyFromSecret(c)
+			c.SiteKeySecretRef.Key = ""
+		}, "spec.captcha.siteKeySecretRef.key"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			withCaptcha(c.mutate)(p)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want Invalid with %q", err, c.want)
+			}
+		})
+	}
+}

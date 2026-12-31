@@ -127,6 +127,23 @@ func TestProxy_FollowsItsInputs(t *testing.T) {
 	}
 	deployment("a rotated header rolls the pods", mounts(&before))
 
+	// And for the Secret of the captcha keys.
+	e.edit(p, proxyCaptcha())
+	condition("a missing captcha Secret is reported", ConditionConfigValid, ReasonSecretNotFound)
+	before = e.configSecretName()
+	captcha := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "captcha"}, Data: map[string][]byte{}}
+	for k, v := range captchaData() {
+		captcha.Data[k] = []byte(v)
+	}
+	e.create(captcha)
+	deployment("the captcha Secret's arrival is applied", mounts(&before))
+	before = e.configSecretName()
+	captcha.Data["secret"] = []byte("sk-456")
+	if err := e.k8s.Update(ctx, captcha); err != nil {
+		t.Fatal(err)
+	}
+	deployment("a rotated captcha key rolls the pods", mounts(&before))
+
 	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
 		replicas := int32(3)
 		s.Replicas = &replicas

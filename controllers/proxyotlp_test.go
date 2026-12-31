@@ -252,12 +252,13 @@ func wantRedacted(t *testing.T, said []string, want string, secrets ...string) {
 	}
 }
 
-// mountedSecrets is a proxy that runs on a config holding an API key and a
-// header, whose own Secrets are then deleted: only the config still has them.
+// mountedSecrets is a proxy that runs on a config holding an API key, a
+// header and the captcha keys, whose own Secrets are then deleted: only the config still has them.
 func (e *proxyEnv) mountedSecrets(p *synapsev1alpha1.SynapseProxy, secrets ...*corev1.Secret) {
 	e.t.Helper()
 	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
 		proxyOTLP(secretHeader("authorization", "otlp"))(s)
+		proxyCaptcha()(s)
 		s.Platform = &synapsev1alpha1.PlatformSpec{
 			APIKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: "creds", Key: "API_KEY"},
 		}
@@ -276,10 +277,14 @@ func (e *proxyEnv) userSecrets() []*corev1.Secret {
 	return []*corev1.Secret{
 		e.secret("otlp", map[string]string{"authorization": "Bearer tok_A1"}),
 		e.secret("creds", map[string]string{"API_KEY": "key-7"}),
+		e.secret("captcha", captchaData()),
 	}
 }
 
-const quotedConfig = "error: bad config: Bearer tok_A1 with key-7\n"
+const (
+	quotedConfig   = "error: bad config: Bearer tok_A1 with key-7, " + captchaSite + " " + captchaSecret + " " + captchaJWT + "\n"
+	redactedConfig = "bad config: [redacted] with [redacted], [redacted] [redacted] [redacted]"
+)
 
 func TestRoutesCheck_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
 	e := newProxyEnv(t)
@@ -297,7 +302,7 @@ func TestRoutesCheck_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
 	if p.Status.RoutesCheck == nil || p.Status.RoutesCheck.Result != synapsev1alpha1.ConfigCheckFailed {
 		t.Fatalf("status.routesCheck is %+v", p.Status.RoutesCheck)
 	}
-	wantRedacted(t, append(drain(events), jsonOf(t, p.Status)), "bad config: [redacted] with [redacted]", "tok_A1", "key-7")
+	wantRedacted(t, append(drain(events), jsonOf(t, p.Status)), redactedConfig, "tok_A1", "key-7", captchaSite, captchaSecret, captchaJWT)
 }
 
 func TestTenantStep_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
@@ -315,7 +320,7 @@ func TestTenantStep_RefusalDoesNotRepeatTheMountedConfig(t *testing.T) {
 	if got := ledger[e.ns+"/tenant"].Result; got != "Failed" {
 		t.Fatalf("the verdict is %q", got)
 	}
-	wantRedacted(t, append(drain(events), jsonOf(t, ledger)), "bad config: [redacted] with [redacted]", "tok_A1", "key-7")
+	wantRedacted(t, append(drain(events), jsonOf(t, ledger)), redactedConfig, "tok_A1", "key-7", captchaSite, captchaSecret, captchaJWT)
 }
 
 func TestProxyConfigRedactions(t *testing.T) {
@@ -333,6 +338,11 @@ func TestProxyConfigRedactions(t *testing.T) {
 		"otlp that is text":      {"platform:\n  api_key: k-1\ntelemetry:\n  otlp: x\n", []string{"k-1"}},
 		"headers that are text":  {"platform:\n  api_key: k-1\ntelemetry:\n  otlp:\n    headers: x\n", []string{"k-1"}},
 		"platform that is text":  {"platform: x\ntelemetry:\n  otlp:\n    headers:\n      a: v-1\n", []string{"v-1"}},
+		"the captcha keys": {"proxy:\n  captcha:\n    provider: turnstile\n    site_key: s-1\n    secret_key: k-2\n    jwt_secret: j-3\n",
+			[]string{"j-3", "k-2", "s-1"}},
+		"captcha settings that are not text": {"platform:\n  api_key: k-1\nproxy:\n  captcha:\n    site_key: 7\n    jwt_secret: null\n",
+			[]string{"k-1"}},
+		"a captcha that is not a section": {"platform:\n  api_key: k-1\nproxy:\n  captcha: none\n", []string{"k-1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := proxyConfigRedactions([]byte(tc.config))
@@ -352,8 +362,8 @@ func TestProxy_SecretValuesStayInTheConfigSecret(t *testing.T) {
 			s.Platform = &synapsev1alpha1.PlatformSpec{
 				APIKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: "creds", Key: "API_KEY"},
 			}
-		})
-	if !strings.Contains(e.mountedConfig(), "Bearer tok_A1") {
+		}, proxyCaptcha())
+	if !strings.Contains(e.mountedConfig(), "Bearer tok_A1") || !strings.Contains(e.mountedConfig(), captchaJWT) {
 		t.Fatalf("the config lacks the header:\n%s", e.mountedConfig())
 	}
 	events := e.withChecker(real)
@@ -370,12 +380,12 @@ func TestProxy_SecretValuesStayInTheConfigSecret(t *testing.T) {
 	}
 	said = append(said, jsonOf(t, maps))
 	for _, s := range secrets.Items {
-		if s.Name == "otlp" || s.Name == "creds" || s.Labels[proxyPartLabel] == proxyPartConfig {
+		if s.Name == "otlp" || s.Name == "creds" || s.Name == "captcha" || s.Labels[proxyPartLabel] == proxyPartConfig {
 			continue
 		}
 		for _, v := range s.Data {
 			said = append(said, string(v))
 		}
 	}
-	wantRedacted(t, said, "bad config: [redacted] with [redacted]", "tok_A1", "key-7")
+	wantRedacted(t, said, redactedConfig, "tok_A1", "key-7", captchaSite, captchaSecret, captchaJWT)
 }

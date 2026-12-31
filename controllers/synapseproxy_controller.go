@@ -88,6 +88,9 @@ const proxyAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
 // proxyOTLPSecretIndex is the same for the Secrets of the OTLP headers.
 const proxyOTLPSecretIndex = "spec.telemetry.otlp.headers.valueFrom.secretKeyRef.name"
 
+// proxyCaptchaSecretIndex is the same for the Secrets of the captcha keys.
+const proxyCaptchaSecretIndex = "spec.captcha.secretRefs.name"
+
 // proxySnippetConfigMapIndex is the same for the ConfigMaps of spec.snippet.
 const proxySnippetConfigMapIndex = "spec.snippet.configMapRef.name"
 
@@ -210,6 +213,15 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return o, nil
 	}
 
+	captchaSecrets, reason, message, err := resolveProxyCaptcha(ctx, r.Client, proxy.Namespace, proxy.Spec.Captcha)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
 	access, flow, reason, message, err := resolveProxySnippetFiles(ctx, r.ruleReader(), proxy)
 	if err != nil {
 		return nil, err
@@ -229,7 +241,7 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 	}
 
 	cfg, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxy, APIKey: apiKey, OTLPSecrets: headerSecrets,
-		AccessSnippetFiles: agentRuleFileNames(access), FlowSnippetFiles: agentRuleFileNames(flow)})
+		CaptchaSecrets: captchaSecrets, AccessSnippetFiles: agentRuleFileNames(access), FlowSnippetFiles: agentRuleFileNames(flow)})
 	if len(errs) > 0 {
 		o.invalid(ReasonInvalidConfig, errs.ToAggregate().Error())
 		return o, nil
@@ -793,12 +805,19 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	// The Secrets of the API key and of the OTLP headers are the user's, not
-	// the proxy's, so they are found through an index rather than through
-	// ownership.
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseProxy{}, proxyCaptchaSecretIndex,
+		func(obj client.Object) []string {
+			return proxyCaptchaSecretNames(obj.(*synapsev1alpha1.SynapseProxy).Spec.Captcha)
+		})
+	if err != nil {
+		return err
+	}
+	// The Secrets of the API key, of the OTLP headers and of the captcha keys
+	// are the user's, not the proxy's, so they are found through an index
+	// rather than through ownership.
 	readers := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, secret client.Object) []reconcile.Request {
 		var reqs []reconcile.Request
-		for _, index := range []string{proxyAPIKeySecretIndex, proxyOTLPSecretIndex} {
+		for _, index := range []string{proxyAPIKeySecretIndex, proxyOTLPSecretIndex, proxyCaptchaSecretIndex} {
 			var proxies synapsev1alpha1.SynapseProxyList
 			if err := r.List(ctx, &proxies, client.InNamespace(secret.GetNamespace()),
 				client.MatchingFields{index: secret.GetName()}); err != nil {
