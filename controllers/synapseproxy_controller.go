@@ -184,6 +184,11 @@ func (r *SynapseProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy) (*proxyOutcome, error) {
 	o := &proxyOutcome{}
 
+	if message := validateProxyVolumes(&proxy.Spec); message != "" {
+		o.invalid(ReasonInvalidVolumes, message)
+		return o, nil
+	}
+
 	apiKey, reason, message, err := r.apiKey(ctx, proxy)
 	if err != nil {
 		return nil, err
@@ -851,7 +856,13 @@ func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapse
 		return false, true, nil
 	}
 	policy := checkPolicy(proxy.Spec.ConfigCheck)
-	d, err := decideCheck(ctx, r.Checker, proxyCheckInput(proxy, secretName, hash, apiKey, policy, pages), proxy.Status.ConfigCheck,
+	in := proxyCheckInput(proxy, secretName, hash, apiKey, policy, pages)
+	in.HoldRefused = true
+	if len(proxy.Spec.Volumes)+len(proxy.Spec.VolumeMounts) > 0 {
+		// What a user volume holds can change under an unchanged key.
+		in.Generation = proxy.Generation
+	}
+	d, err := decideCheck(ctx, r.Checker, in, proxy.Status.ConfigCheck,
 		meta.FindStatusCondition(proxy.Status.Conditions, ConditionConfigValid))
 	if err != nil {
 		return false, false, err
@@ -962,7 +973,7 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 	if pages != nil {
 		hash += ":" + pages.Hash()
 	}
-	return checkInput{
+	in := checkInput{
 		Owner: p, Kind: "SynapseProxy", Image: p.Spec.Image, ConfigHash: hash, APIKey: apiKey, Policy: policy,
 		RetryNotRun:      pages != nil,
 		ImagePullSecrets: p.Spec.ImagePullSecrets, NodeSelector: p.Spec.NodeSelector,
@@ -983,6 +994,13 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 		},
 		CompanionVolume: "upstreams", CompanionMountPath: path.Dir(proxyUpstreamsFile),
 	}
+	volumes, mounts, unmirrored, suffix := proxyCheckMounts(&p.Spec)
+	in.Volumes, in.Mounts = append(in.Volumes, volumes...), append(in.Mounts, mounts...)
+	in.Unmirrored = unmirrored
+	in.ConfigHash += suffix
+	// The proxy reads its files as root, so a check of them does too.
+	in.RunAsRoot = suffix != ""
+	return in
 }
 
 // stubRoutesData is the data of a stub routes ConfigMap: the template files of

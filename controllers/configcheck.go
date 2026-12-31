@@ -102,6 +102,9 @@ type checkInput struct {
 	// RetryNotRun has a verdict of NotRun checked again at checkNotRunRetry
 	// under IfPossible too, for a candidate that is held until it passes.
 	RetryNotRun bool
+	// HoldRefused holds the candidate under IfPossible too when the API
+	// server refuses the check Job: the workload is built from the same spec.
+	HoldRefused bool
 
 	// Args are the arguments of the Synapse container.
 	Args []string
@@ -313,6 +316,8 @@ type checkResult struct {
 	// Generation is the one the verdict is about: the generation the
 	// candidate was built from. Zero when it is not known.
 	Generation int64
+	// Refused says the API server refused the check Job.
+	Refused bool
 }
 
 // Checker runs a configuration check. A nil Checker on the reconciler means
@@ -401,7 +406,10 @@ func checkMessage(raw string, redact ...string) string {
 			keep = append(keep, line)
 		}
 	}
-	msg := strings.Join(keep, "\n")
+	return clipMessage(strings.Join(keep, "\n"))
+}
+
+func clipMessage(msg string) string {
 	if len(msg) > checkMessageMax {
 		msg = msg[:checkMessageMax]
 		for !utf8.ValidString(msg) {
@@ -542,6 +550,10 @@ func (c *jobChecker) create(ctx context.Context, job *batchv1.Job) (checkResult,
 		return checkResult{}, existing, nil
 	case apierrors.IsForbidden(err):
 		return checkResult{State: checkNotRun, Message: "the operator may not create check Jobs"}, nil, nil
+	case apierrors.IsInvalid(err):
+		// The user's fields can pass the operator and still make no valid
+		// pod. An error here would block everything behind the check.
+		return checkResult{State: checkNotRun, Refused: true, Message: clipMessage("the API server refused the check Job: " + err.Error())}, nil, nil
 	}
 	return checkResult{}, nil, err
 }
@@ -700,6 +712,16 @@ func (d checkDecision) Valid() metav1.Condition {
 	return metav1.Condition{Type: ConditionConfigValid, Status: metav1.ConditionUnknown, Reason: d.Reason, Message: d.Message}
 }
 
+// judge is what res says about in: a refusal is no verdict while the check
+// lacks a volume, since the missing files may be its cause.
+func (in checkInput) judge(res checkResult) checkResult {
+	if res.State == checkFailed && len(in.Unmirrored) > 0 {
+		return checkResult{State: checkNotRun, Message: fmt.Sprintf("synapse refused the configuration, but the check cannot mirror the volumes %s: %s",
+			strings.Join(in.Unmirrored, ", "), res.Message)}
+	}
+	return res
+}
+
 // decideCheck runs the check for in, unless the status already holds its
 // verdict. valid is the ConfigValid condition now stored, which keeps the
 // message of an earlier refusal.
@@ -733,11 +755,7 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 	if err != nil {
 		return checkDecision{}, err
 	}
-	if res.State == checkFailed && len(in.Unmirrored) > 0 {
-		// The refusal may come from a volume the check does not have.
-		res = checkResult{State: checkNotRun, Message: fmt.Sprintf("synapse refused the configuration, but the check cannot mirror the volumes %s: %s",
-			strings.Join(in.Unmirrored, ", "), res.Message)}
-	}
+	res = in.judge(res)
 	gen := in.Generation
 	if res.Generation != 0 {
 		gen = res.Generation
@@ -755,7 +773,8 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 	case checkImagePull:
 		d.Held, d.Reason, d.Message, d.Requeue = true, ReasonCheckImageNotPulled, res.Message, checkPendingRetry
 	case checkNotRun:
-		if policy == synapsev1alpha1.ConfigCheckIfPossible {
+		refused := res.Refused && in.HoldRefused
+		if policy == synapsev1alpha1.ConfigCheckIfPossible && !refused {
 			if in.RetryNotRun {
 				d.Requeue = checkNotRunRetry
 				if prior != nil && prior.Hash == key && prior.Result == synapsev1alpha1.ConfigCheckNotRun {
@@ -768,6 +787,9 @@ func decideCheck(ctx context.Context, checker Checker, in checkInput, prior *syn
 		}
 		d.Held, d.Reason, d.Requeue = true, ReasonCheckConfigNotRun, checkNotRunRetry
 		d.Message = "the configuration could not be checked, and policy Required holds it: " + res.Message
+		if policy == synapsev1alpha1.ConfigCheckIfPossible {
+			d.Message = "the configuration could not be checked and is held: " + res.Message
+		}
 	default:
 		if in.RetryNotRun && prior != nil && prior.Hash == key && prior.Result == synapsev1alpha1.ConfigCheckNotRun {
 			// The configuration is already applied: only the pages wait.

@@ -188,6 +188,33 @@ func TestSynapseProxy_ServerBoundsAreAccepted(t *testing.T) {
 	mustCreate(t, p)
 }
 
+func TestSynapseProxy_VolumesAreAccepted(t *testing.T) {
+	p := validProxy()
+	p.Spec.Volumes = []corev1.Volume{
+		{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/run/synapse"}}},
+		{Name: "rules", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "my-rules"}}}},
+	}
+	p.Spec.VolumeMounts = []corev1.VolumeMount{
+		{Name: "host", MountPath: "/run/synapse"},
+		{Name: "rules", MountPath: "/etc/synapse/rules"},
+		{Name: "rules", MountPath: "/etc/synapse/rules-again"},
+	}
+	mustCreate(t, p)
+	if len(p.Spec.Volumes) != 2 || len(p.Spec.VolumeMounts) != 3 {
+		t.Errorf("volumes = %d, mounts = %d, want 2 and 3 kept", len(p.Spec.Volumes), len(p.Spec.VolumeMounts))
+	}
+}
+
+func emptyVolumes(n int) []corev1.Volume {
+	volumes := make([]corev1.Volume, n)
+	for i := range volumes {
+		volumes[i] = corev1.Volume{Name: fmt.Sprintf("v%d", i),
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	}
+	return volumes
+}
+
 func TestSynapseProxy_ResponsePageSetsAreAccepted(t *testing.T) {
 	p := validProxy()
 	p.Spec.ResponsePages = setsWith("strict", "a", strings.Repeat("b", 63))
@@ -482,6 +509,27 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"a config that is not an object",
 			func(p *v1alpha1.SynapseProxy) { p.Spec.Config = &runtime.RawExtension{Raw: []byte(`"mode: proxy"`)} },
 			"spec.config"},
+		{"two volumes with one name",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Volumes = append(emptyVolumes(1), emptyVolumes(1)...) },
+			"Duplicate value"},
+		{"two mounts at one path",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.Volumes = emptyVolumes(2)
+				p.Spec.VolumeMounts = []corev1.VolumeMount{{Name: "v0", MountPath: "/mnt/a"}, {Name: "v1", MountPath: "/mnt/a"}}
+			},
+			"Duplicate value"},
+		{"17 volumes",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Volumes = emptyVolumes(17) },
+			"spec.volumes"},
+		{"17 volume mounts",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.Volumes = emptyVolumes(1)
+				for i := range 17 {
+					p.Spec.VolumeMounts = append(p.Spec.VolumeMounts,
+						corev1.VolumeMount{Name: "v0", MountPath: fmt.Sprintf("/mnt/%d", i)})
+				}
+			},
+			"spec.volumeMounts"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -233,6 +233,7 @@ func (s *tenantStep) Run(ctx context.Context, m *renderModel) error {
 		if err != nil {
 			return err
 		}
+		res = ci.judge(res)
 		switch res.State {
 		case checkPassed:
 			entry = tenantEntry{Hash: ts.Hash, Key: key, Result: tenantPassed}

@@ -87,6 +87,10 @@ func mirrorVolumes(volumes []corev1.Volume, mounts []corev1.VolumeMount) (mirror
 	for _, m := range mounts {
 		if whole[m.Name] || partial[m.Name] {
 			m.ReadOnly = true
+			// Only a privileged container may have it, which the check's is not.
+			if m.MountPropagation != nil && *m.MountPropagation == corev1.MountPropagationBidirectional {
+				m.MountPropagation = nil
+			}
 			mirroredMounts = append(mirroredMounts, m)
 		}
 	}
