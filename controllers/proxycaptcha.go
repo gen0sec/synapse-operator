@@ -87,8 +87,9 @@ func captchaConfig(captcha *synapsev1alpha1.ProxyCaptchaSpec, secrets ProxyCaptc
 		switch {
 		case value == "":
 			errs = append(errs, field.Invalid(at, "", "the value is empty"))
-		case !isHeaderValue(value) || strings.ContainsRune(value, '\t'):
-			errs = append(errs, field.Invalid(at, "<redacted>", "the value holds control characters or is not text"))
+		// U+2028 and U+2029 break a line without being control characters.
+		case !isHeaderValue(value) || strings.ContainsAny(value, "\t\u2028\u2029"):
+			errs = append(errs, field.Invalid(at, "<redacted>", "the value holds line breaks or control characters, or is not text"))
 		}
 		return value
 	}

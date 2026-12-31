@@ -2,10 +2,12 @@ package controllers
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	synapsev1alpha1 "synapse-operator/api/v1alpha1"
@@ -90,9 +92,11 @@ func TestRenderProxyConfig_Captcha(t *testing.T) {
 		} {
 			for kind, value := range map[string]string{
 				"empty": "", "whitespace": " \n",
-				"two lines":         "hidden-0123456789abcdef\nhidden-0123456789abcdef",
-				"control character": "hidden-0123456789abcdef0123456789abcdef\x00",
-				"not text":          "hidden-0123456789abcdef0123456789abcdef\xff",
+				"two lines":           "hidden-0123456789abcdef\nhidden-0123456789abcdef",
+				"line separator":      "hidden-0123456789abcdef\u2028hidden-0123456789abcdef",
+				"paragraph separator": "hidden-0123456789abcdef\u2029hidden-0123456789abcdef",
+				"control character":   "hidden-0123456789abcdef0123456789abcdef\x00",
+				"not text":            "hidden-0123456789abcdef0123456789abcdef\xff",
 			} {
 				t.Run(name+" "+kind, func(t *testing.T) {
 					keys := captchaKeys()
@@ -141,6 +145,18 @@ func TestRenderProxyConfig_Captcha(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "spec.config.proxy.captcha."+key+":") ||
 				!strings.Contains(err.Error(), "spec.captcha") {
 				t.Errorf("%s: err = %v", key, err)
+			}
+		}
+	})
+
+	t.Run("spec.config may not replace a captcha section with something else", func(t *testing.T) {
+		for _, config := range []string{
+			`{"proxy": null}`, `{"proxy": "x"}`, `{"proxy": ["x"]}`,
+			`{"proxy": {"captcha": null}}`, `{"proxy": {"captcha": "x"}}`, `{"proxy": {"captcha": ["x"]}}`,
+		} {
+			_, errs := RenderProxyConfig(in(captchaKeys(), rawConfig(config)))
+			if len(errs) == 0 || !strings.HasPrefix(errs[0].Field, "spec.config.proxy") {
+				t.Errorf("%s: errs = %v", config, errs)
 			}
 		}
 	})
@@ -233,6 +249,73 @@ func TestProxy_MissingCaptchaSecret(t *testing.T) {
 			if e.get("edge", &d) || len(e.configSecrets()) != 0 {
 				t.Errorf("something was applied: config Secrets %v", e.configSecrets())
 			}
+		})
+	}
+}
+
+func TestProxy_BrokenCaptchaSecretKeepsTheRunningProxy(t *testing.T) {
+	with := func(key, value string) map[string]string {
+		data := captchaData()
+		data[key] = value
+		return data
+	}
+	removed := captchaData()
+	delete(removed, "secret")
+	for name, tc := range map[string]struct {
+		data   map[string]string // nil deletes the Secret
+		reason string
+	}{
+		"Secret deleted":   {nil, ReasonSecretNotFound},
+		"key removed":      {removed, ReasonSecretKeyNotFound},
+		"value emptied":    {with("jwt", ""), ReasonSecretKeyNotFound},
+		"two lines":        {with("site", "site-a\nsite-b"), ReasonInvalidConfig},
+		"short jwt secret": {with("jwt", "too-short"), ReasonInvalidConfig},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newProxyEnv(t)
+			keys := e.secret("captcha", captchaData())
+			p := e.running(proxyCaptcha())
+			before, config := e.configSecretName(), e.mountedConfig()
+			template := e.deployment().Spec.Template
+			secrets := e.configSecrets()
+			set := func(data map[string]string) {
+				change(t, e.k8s, keys, func() {
+					keys.Data = map[string][]byte{}
+					for k, v := range data {
+						keys.Data[k] = []byte(v)
+					}
+				})
+			}
+
+			if tc.data != nil {
+				set(tc.data)
+			} else if err := e.k8s.Delete(e.ctx, keys); err != nil {
+				t.Fatal(err)
+			}
+			e.reconcile(p)
+
+			wantCondition(t, p, ConditionConfigValid, metav1.ConditionFalse, tc.reason)
+			if got := e.configSecretName(); got != before {
+				t.Errorf("config Secret %s, want %s", got, before)
+			}
+			if got := e.mountedConfig(); got != config {
+				t.Errorf("the config changed:\n%s", got)
+			}
+			if got := e.configSecrets(); !slices.Equal(got, secrets) {
+				t.Errorf("config Secrets %v, want %v", got, secrets)
+			}
+			if got := e.deployment().Spec.Template; !equality.Semantic.DeepEqual(got, template) {
+				t.Errorf("the pod template changed: %+v", got)
+			}
+
+			if tc.data != nil {
+				set(captchaData())
+			} else {
+				e.secret("captcha", captchaData())
+			}
+			e.reconcile(p)
+
+			wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
 		})
 	}
 }

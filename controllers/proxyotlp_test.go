@@ -328,11 +328,13 @@ func TestProxyConfigRedactions(t *testing.T) {
 		config string
 		want   []string
 	}{
-		"nothing secret":         {"proxy:\n  h2c: true\n", nil},
-		"not a config":           {"\t", nil},
-		"the API key":            {"platform:\n  api_key: k-1\n", []string{"k-1"}},
-		"every header":           {"telemetry:\n  otlp:\n    headers:\n      a: v-1\n      b: v-2\n", []string{"v-1", "v-2"}},
-		"both":                   {"platform:\n  api_key: k-1\ntelemetry:\n  otlp:\n    headers:\n      a: v-1\n", []string{"k-1", "v-1"}},
+		"nothing secret": {"proxy:\n  h2c: true\n", nil},
+		"not a config":   {"\t", nil},
+		"the API key":    {"platform:\n  api_key: k-1\n", []string{"k-1"}},
+		"every header":   {"telemetry:\n  otlp:\n    headers:\n      a: v-1\n      b: v-2\n", []string{"v-1", "v-2"}},
+		"both":           {"platform:\n  api_key: k-1\ntelemetry:\n  otlp:\n    headers:\n      a: v-1\n", []string{"k-1", "v-1"}},
+		"captcha keys beside an odd telemetry": {"telemetry: x\nproxy:\n  captcha:\n    secret_key: k-2\n    jwt_secret: j-3\n",
+			[]string{"j-3", "k-2"}},
 		"values that are not":    {"platform:\n  api_key: \"\"\ntelemetry:\n  otlp:\n    headers:\n      a: null\n", nil},
 		"telemetry that is text": {"platform:\n  api_key: k-1\ntelemetry: x\n", []string{"k-1"}},
 		"otlp that is text":      {"platform:\n  api_key: k-1\ntelemetry:\n  otlp: x\n", []string{"k-1"}},
