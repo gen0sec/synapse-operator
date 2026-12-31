@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -434,6 +435,82 @@ func TestConfigCheckImagePullHoldsBothPolicies(t *testing.T) {
 			return reason
 		})
 		c.stayFor(t, 10*time.Second, secret, pods, image)
+	}
+}
+
+// A check Job without a verdict follows the pod inputs of the spec: one whose
+// pod no node takes is replaced when the nodeSelector is corrected, long
+// before anything else would end or retry it.
+func TestCheckJobFollowsPodInputs(t *testing.T) {
+	// The operator itself retries a check that gave no verdict after five
+	// minutes, and the Job's deadline is ten. Only a replacement caused by the
+	// edit comes within this.
+	const replacedWithin = time.Minute
+
+	c := newCluster(t)
+	c.startCheckedProxy(t, func(s *synapsev1alpha1.SynapseProxySpec) {
+		s.ConfigCheck = &synapsev1alpha1.ConfigCheckSpec{Policy: synapsev1alpha1.ConfigCheckRequired}
+		s.NodeSelector = map[string]string{"synapse.gen0sec.com/e2e-node": "none"}
+	})
+
+	var stuck batchv1.Job
+	eventually(t, soon, "the check pod waits for a node", func() string {
+		jobs, err := c.checkJobs()
+		if err != nil {
+			return err.Error()
+		}
+		if len(jobs) != 1 {
+			return fmt.Sprintf("the proxy has %d check Jobs, want 1", len(jobs))
+		}
+		stuck = jobs[0]
+		var pods corev1.PodList
+		if err := c.k8s.List(c.ctx, &pods, client.InNamespace(proxyNamespace), client.MatchingLabels{"job-name": stuck.Name}); err != nil {
+			return err.Error()
+		}
+		if len(pods.Items) != 1 || pods.Items[0].Status.Phase != corev1.PodPending {
+			return fmt.Sprintf("the check Job %s has no single Pending pod: %d pods", stuck.Name, len(pods.Items))
+		}
+		for _, cond := range pods.Items[0].Status.Conditions {
+			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse && cond.Reason == corev1.PodReasonUnschedulable {
+				return ""
+			}
+		}
+		return "the check pod is not reported as unschedulable"
+	})
+
+	corrected := map[string]string{corev1.LabelOSStable: "linux"}
+	c.setSpec(t, func(s *synapsev1alpha1.SynapseProxySpec) { s.NodeSelector = corrected })
+
+	var replaced batchv1.Job
+	eventually(t, replacedWithin, "the stuck check Job is replaced", func() string {
+		jobs, err := c.checkJobs()
+		if err != nil {
+			return err.Error()
+		}
+		for _, j := range jobs {
+			if j.UID != stuck.UID {
+				replaced = j
+				return ""
+			}
+		}
+		return fmt.Sprintf("the check Job %s of UID %s is still the only one", stuck.Name, stuck.UID)
+	})
+	age := replaced.CreationTimestamp.Sub(stuck.CreationTimestamp.Time)
+	t.Logf("the check Job was replaced %s after it was made", age)
+	if age >= 2*time.Minute {
+		t.Errorf("the check Job was replaced %s after it was made, want the edit to replace it", age)
+	}
+	if got := replaced.Spec.Template.Spec.NodeSelector; !maps.Equal(got, corrected) {
+		t.Errorf("the new check Job selects %v, want %v", got, corrected)
+	}
+
+	eventually(t, afterASync, "the check passes and the proxy becomes ready", c.ready)
+	if r, err := c.verdict(); err != nil || r != synapsev1alpha1.ConfigCheckPassed {
+		t.Errorf("status.configCheck.result is %q (%v), want Passed", r, err)
+	}
+	jobs := c.checkJobsNow(t)
+	if len(jobs) != 1 || jobs[0].UID != replaced.UID || jobs[0].Status.Succeeded != 1 {
+		t.Errorf("the check did not pass in the new Job %s: %+v", replaced.UID, jobs)
 	}
 }
 
