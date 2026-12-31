@@ -8,6 +8,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	kptr "k8s.io/utils/ptr"
@@ -383,5 +384,182 @@ func TestCheckJob_PodAsRoot(t *testing.T) {
 	if kptr.Deref(c.RunAsNonRoot, true) || len(c.Capabilities.Drop) != 1 || c.Capabilities.Drop[0] != "ALL" || len(c.Capabilities.Add) != 0 ||
 		kptr.Deref(c.AllowPrivilegeEscalation, true) || !kptr.Deref(c.ReadOnlyRootFilesystem, false) {
 		t.Errorf("the container's security context is %+v", c)
+	}
+}
+
+var checkPullSecretChange = func(in *checkInput) {
+	in.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "other-registry"}}
+}
+
+func imagePullJob(e *jobCheckerEnv) {
+	e.t.Helper()
+	e.check()
+	e.pod(e.job(), corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}})
+	if res := e.check(); res.State != checkImagePull {
+		e.t.Fatalf("verdict is %v, want image pull", res.State)
+	}
+}
+
+func expectReplaced(e *jobCheckerEnv, old *batchv1.Job) {
+	e.t.Helper()
+	if res := e.check(); res.State != checkPending {
+		e.t.Fatalf("verdict is %v, want pending", res.State)
+	}
+	job := e.job()
+	if job.UID == old.UID {
+		e.t.Fatal("the Job was kept")
+	}
+	want, _ := buildCheckJob(e.in)
+	got := job.Spec.Template.Spec
+	if !equality.Semantic.DeepEqual(got.ImagePullSecrets, want.Spec.Template.Spec.ImagePullSecrets) ||
+		!equality.Semantic.DeepEqual(got.NodeSelector, want.Spec.Template.Spec.NodeSelector) ||
+		!equality.Semantic.DeepEqual(got.Tolerations, want.Spec.Template.Spec.Tolerations) ||
+		!equality.Semantic.DeepEqual(got.Affinity, want.Spec.Template.Spec.Affinity) {
+		e.t.Errorf("the new Job does not have the new pod inputs: %+v", got)
+	}
+}
+
+func TestJobChecker_PendingJobFollowsItsPodInputs(t *testing.T) {
+	for name, change := range map[string]func(*checkInput){
+		"pull secrets":  checkPullSecretChange,
+		"node selector": func(in *checkInput) { in.NodeSelector = map[string]string{"pool": "core"} },
+		"tolerations":   func(in *checkInput) { in.Tolerations = nil },
+		"affinity":      func(in *checkInput) { in.Affinity = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newJobCheckerEnv(t)
+			e.check()
+			old := e.job()
+			change(&e.in)
+			expectReplaced(e, old)
+		})
+	}
+}
+
+func TestJobChecker_ImagePullJobFollowsItsPodInputs(t *testing.T) {
+	for name, deadline := range map[string]bool{"before the deadline": false, "after the deadline": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newJobCheckerEnv(t)
+			imagePullJob(e)
+			old := e.job()
+			if deadline {
+				e.dropPods()
+				old.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "DeadlineExceeded"}}
+				if err := e.c.Status().Update(e.ctx, old); err != nil {
+					t.Fatal(err)
+				}
+				e.now = e.now.Add(11 * time.Minute)
+			}
+			checkPullSecretChange(&e.in)
+			expectReplaced(e, old)
+		})
+	}
+}
+
+func TestJobChecker_AVerdictOutlivesAChangeOfPodInputs(t *testing.T) {
+	for want, code := range map[checkState]int32{checkPassed: 0, checkFailed: 1} {
+		t.Run(want.String(), func(t *testing.T) {
+			e := newJobCheckerEnv(t)
+			e.check()
+			e.check() // the candidate
+			old := e.job()
+			e.pod(old, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code}})
+
+			checkPullSecretChange(&e.in)
+			if res := e.check(); res.State != want {
+				t.Fatalf("verdict is %v, want %v", res.State, want)
+			}
+			if e.job().UID != old.UID {
+				t.Error("the Job was replaced")
+			}
+		})
+	}
+}
+
+func TestJobChecker_PendingJobWithTheSameInputsStays(t *testing.T) {
+	e := newJobCheckerEnv(t)
+	e.check()
+	old := e.job()
+	for range 2 {
+		if res := e.check(); res.State != checkPending {
+			t.Fatalf("verdict is %v, want pending", res.State)
+		}
+	}
+	if e.job().UID != old.UID {
+		t.Error("the Job was replaced")
+	}
+}
+
+func TestJobChecker_PendingJobWithoutAPodHashIsReplacedOnce(t *testing.T) {
+	e := newJobCheckerEnv(t)
+	old := e.plant(func(j *batchv1.Job) { delete(j.Annotations, checkPodAnnotation) })
+	expectReplaced(e, old)
+	replaced := e.job()
+	e.check()
+	if e.job().UID != replaced.UID {
+		t.Error("the Job was replaced again")
+	}
+}
+
+func TestJobChecker_AnUnfinishedNotRunJobFollowsItsPodInputs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		annotated, change, replaced bool
+	}{
+		"changed inputs": {annotated: true, change: true, replaced: true},
+		"no pod hash":    {replaced: true},
+		"same inputs":    {annotated: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newJobCheckerEnv(t)
+			old := e.plant(func(j *batchv1.Job) {
+				if !tc.annotated {
+					delete(j.Annotations, checkPodAnnotation)
+				}
+			})
+			e.pod(old, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}})
+			e.now = e.now.Add(checkPatience + time.Second)
+			if tc.change {
+				checkPullSecretChange(&e.in)
+			}
+			if tc.replaced {
+				expectReplaced(e, old)
+				return
+			}
+			if res := e.check(); res.State != checkNotRun {
+				t.Fatalf("verdict is %v, want not run", res.State)
+			}
+			if e.job().UID != old.UID {
+				t.Error("the Job was replaced")
+			}
+		})
+	}
+}
+
+func TestJobChecker_AFinishedNotRunJobOutlivesAChangeOfPodInputs(t *testing.T) {
+	for name, finish := range map[string]func(*jobCheckerEnv, *batchv1.Job){
+		"the container ended": func(e *jobCheckerEnv, job *batchv1.Job) {
+			e.pod(job, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2}})
+		},
+		"the Job failed": func(e *jobCheckerEnv, job *batchv1.Job) {
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "DeadlineExceeded"}}
+			if err := e.c.Status().Update(e.ctx, job); err != nil {
+				e.t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newJobCheckerEnv(t)
+			e.check()
+			old := e.job()
+			finish(e, old)
+			e.now = e.now.Add(checkPatience + time.Second)
+			checkPullSecretChange(&e.in)
+			if res := e.check(); res.State != checkNotRun {
+				t.Fatalf("verdict is %v, want not run", res.State)
+			}
+			if e.job().UID != old.UID {
+				t.Error("the Job was replaced")
+			}
+		})
 	}
 }
