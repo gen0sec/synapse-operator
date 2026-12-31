@@ -7,7 +7,8 @@ type ConfigCheckPolicy string
 
 const (
 	// ConfigCheckIfPossible holds back a configuration that Synapse refuses.
-	// When the check cannot run, the configuration is applied.
+	// When the check cannot run, the configuration is applied, unless the API
+	// server refused the check Job.
 	ConfigCheckIfPossible ConfigCheckPolicy = "IfPossible"
 	// ConfigCheckRequired holds back a configuration until a check has passed.
 	ConfigCheckRequired ConfigCheckPolicy = "Required"
