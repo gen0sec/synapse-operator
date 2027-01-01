@@ -556,8 +556,8 @@ func TestJobChecker_AJobTheAPIServerRefusesIsNoVerdict(t *testing.T) {
 }
 
 // A Job that replaces one of the same key can be refused too. The companion
-// of the removed Job stays in envtest, which has no garbage collector, and
-// must not block the next good Job.
+// of the removed Job is still there for a moment, and must not block the next
+// good Job.
 func TestJobChecker_ARefusedReplacementDoesNotBlockTheNextCheck(t *testing.T) {
 	bad := []corev1.Toleration{{Key: "a", Operator: corev1.TolerationOpExists, Value: "not allowed"}}
 	for _, finished := range []bool{false, true} {
@@ -597,6 +597,8 @@ func TestJobChecker_ARefusedReplacementDoesNotBlockTheNextCheck(t *testing.T) {
 					t.Fatalf("result = %+v", res)
 				}
 			}
+			collectGarbage(t, e.k8s, e.ns)
+			check(in)
 			job := e.onlyCheckJob()
 			var cm corev1.ConfigMap
 			if !e.get(job.Name, &cm) || !metav1.IsControlledBy(&cm, &job) {

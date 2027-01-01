@@ -117,6 +117,40 @@ func (e *jobCheckerEnv) plant(edit func(*batchv1.Job)) *batchv1.Job {
 	return job
 }
 
+// collectGarbage removes the Secrets and ConfigMaps whose Job is gone, as the
+// garbage collector does on a cluster. envtest has none.
+func collectGarbage(t *testing.T, k8s client.Client, ns string) {
+	t.Helper()
+	ctx := context.Background()
+	var jobs batchv1.JobList
+	var secrets corev1.SecretList
+	var configMaps corev1.ConfigMapList
+	for _, list := range []client.ObjectList{&jobs, &secrets, &configMaps} {
+		if err := k8s.List(ctx, list, client.InNamespace(ns)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := map[types.UID]bool{}
+	for _, j := range jobs.Items {
+		live[j.UID] = true
+	}
+	var owned []client.Object
+	for i := range secrets.Items {
+		owned = append(owned, &secrets.Items[i])
+	}
+	for i := range configMaps.Items {
+		owned = append(owned, &configMaps.Items[i])
+	}
+	for _, o := range owned {
+		if ref := metav1.GetControllerOf(o); ref == nil || ref.Kind != "Job" || live[ref.UID] {
+			continue
+		}
+		if err := k8s.Delete(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestJobChecker_PullFailureSurvivesTheDeadline(t *testing.T) {
 	e := newJobCheckerEnv(t)
 	if res := e.check(); res.State != checkPending {

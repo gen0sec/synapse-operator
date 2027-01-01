@@ -173,11 +173,6 @@ func TestAgentPaused_ACheckWithoutAVerdictIsRunAgain(t *testing.T) {
 	if got := e.onlyCheckJob(); got.UID == first.UID {
 		t.Error("the check that gave no verdict was not run again")
 	}
-	// Nothing here collects the first check's candidate. Two more passes
-	// replace it, so no later test's controller finds it.
-	later = 0
-	e.reconcile(a)
-	e.reconcile(a)
 }
 
 // Under IfPossible a stored NotRun stands for what was applied. Pausing asks

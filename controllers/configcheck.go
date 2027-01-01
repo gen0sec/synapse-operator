@@ -598,12 +598,13 @@ func (c *jobChecker) ensureCompanion(ctx context.Context, job *batchv1.Job, comp
 	if metav1.IsControlledBy(existing, job) {
 		return "", nil
 	}
-	// One that an older check of this owner left goes, and the next pass
-	// makes ours.
+	// One that an older check of this owner left goes with its Job. The agent
+	// role grants no delete on Secrets, so garbage collection removes it, and a
+	// later pass makes ours.
 	ref := metav1.GetControllerOf(existing)
 	if ref != nil && ref.Kind == "Job" && existing.GetLabels()[proxyPartLabel] == companion.GetLabels()[proxyPartLabel] &&
 		existing.GetLabels()[checkForLabel] == companion.GetLabels()[checkForLabel] {
-		return "", client.IgnoreNotFound(c.Client.Delete(ctx, existing, client.Preconditions{UID: kptr.To(existing.GetUID())}))
+		return "", nil
 	}
 	return fmt.Sprintf("a %s named %s exists and the check does not own it", companionKind(companion), companion.GetName()), nil
 }
