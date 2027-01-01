@@ -57,6 +57,13 @@ type SynapseAgentSpec struct {
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
+	// Paused stops the operator writing the config Secret, the ServiceAccount
+	// and the DaemonSet. The configuration is still rendered and checked, and
+	// IfPossible holds like Required. Objects that exist are left as they are.
+	//
+	// +optional
+	Paused bool `json:"paused,omitempty"`
+
 	// ConfigCheck sets whether Synapse checks a configuration before the
 	// agent pods are given it. Unset is IfPossible. A change that reaches
 	// running pods without a restart, such as HOME_NET or the rules, is not

@@ -649,6 +649,16 @@ Before a configuration that restarts the pods reaches the agent's Secret and Dae
 
 The Job and pod rules are in `config/agent-controller/rbac.yaml`.
 
+### Pause
+
+`spec.paused: true` stops the operator writing the agent's config Secret, ServiceAccount and DaemonSet. The default is `false`. The configuration is still rendered and checked. `ConfigValid` reports the result, and `READY` is `False`.
+
+- **A new agent gets no pods.**
+- **A running agent keeps running.** Its objects stay as they are. No change reaches them, the hot ones included: a rotated API key, a rule change and a HOME_NET change wait too. `synapse_operator_agent_ready` is 0.
+- **A check that cannot run holds the configuration under `IfPossible` too,** with the reason `CheckConfigNotRun`. The operator tries again, as under `Required`.
+- **A check that passed still counts after unpausing.** A new one runs only for a new key (see [Configuration check](#configuration-check-1)).
+- **Deleting a paused agent works as usual.**
+
 ### Custom IDS rules
 
 `spec.ids.rules` lists up to 16 sources of rule files. Each source is a `configMapRef` or a `secretRef` in the agent's namespace, and may name `keys`. Without `keys`, every key that ends in `.rules` is used.
@@ -933,6 +943,7 @@ Reasons of `Ready`:
 | `Applied` | The DaemonSet runs the current template and every pod is available. The Secret is applied, but kubelet may not have synced the file yet, and Synapse may not have reloaded it. A hot change is not confirmed by this |
 | `RollingOut` | The DaemonSet is not yet observed, or not every pod runs the current template or is available |
 | `NoMatchingNodes` | No node matches the node selector and tolerations |
+| `Paused` | `spec.paused` is `true` and nothing else holds the configuration. Nothing is written |
 | `ConfigInvalid` | `ConfigValid` is false. What runs is left as it is |
 | `NameCollision` | An object of the same name that the agent does not own is in the way. Nothing is written until it is gone |
 
@@ -941,6 +952,17 @@ Reasons of `Ready`:
 ### Migrating from the Helm agent
 
 The `agent.enabled` toggle exists only in the `synapse-stack` chart (an alias of the `synapse` subchart, off by default). For a standalone `synapse` release that runs as the agent, uninstall that release instead.
+
+**Check first,** while the Helm agent still runs:
+
+1. Create the `SynapseAgent` with `spec.paused: true`.
+2. Wait for the configuration to be accepted: `kubectl -n <ns> wait synagent/<name> --for=condition=ConfigValid --timeout=5m`. If it times out, read the conditions.
+3. Follow one of the paths below. Where it says to create the `SynapseAgent`, unpause it instead: `kubectl -n <ns> patch synagent <name> --type=merge -p '{"spec":{"paused":false}}'`.
+
+Two warnings:
+
+- The CRD and the operator MUST both be 0.4.3 or newer first. An older one drops or ignores `spec.paused`, and the pods start.
+- With `spec.configCheck.policy: Off`, `ConfigValid` does not mean that Synapse checked the configuration. It only means that it rendered.
 
 Both paths leave a window. Pick one.
 
