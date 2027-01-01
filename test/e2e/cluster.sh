@@ -6,7 +6,8 @@
 #   cluster.sh load IMAGE...   copy images from the local Docker into it
 #   cluster.sh port PORT       print the host address PORT is published at
 #   cluster.sh down            remove it, and everything in it, if this
-#                              suite started it
+#                              suite started it; fails if it is still
+#                              there after three tries
 #
 # E2E_CLUSTER names the container; synapse-operator-e2e unless it is set.
 # Every container this script starts carries the label below, with the pid of
@@ -35,6 +36,20 @@ port() {
   docker port "$name" "$1/tcp" | head -n 1
 }
 
+# remove deletes the container. A busy Docker can refuse at first, so it tries
+# three times, and says so when the container is still there.
+remove() {
+  local try
+  for try in 1 2 3; do
+    if docker rm --force --volumes "$name" >/dev/null; then
+      return 0
+    fi
+    [ "$try" -eq 3 ] || sleep "${E2E_REMOVE_DELAY:-5}"
+  done
+  echo "the container $name is still there; docker rm --force --volumes $name removes it" >&2
+  return 1
+}
+
 # A start that fails removes the container again, whether docker run itself
 # failed after creating it or a later step did. Only one that carries this
 # run's label is removed: one that was already there is never touched.
@@ -42,7 +57,7 @@ abandon() {
   status=$?
   if [ "$status" -ne 0 ] && [ "$(owner "$name")" = "$me" ]; then
     docker logs --tail 40 "$name" >&2 || true
-    docker rm --force --volumes "$name" >/dev/null 2>&1 || true
+    remove || true
   fi
   exit "$status"
 }
@@ -118,13 +133,13 @@ port)
   ;;
 down)
   if [ -n "$(owner "$name")" ]; then
-    docker rm --force --volumes "$name" >/dev/null 2>&1 || true
+    remove
   elif docker inspect "$name" >/dev/null 2>&1; then
     echo "$name has no $label label, so it is not this suite's; left alone" >&2
   fi
   ;;
 *)
-  sed -n '2,11p' "$0" >&2
+  sed -n '2,12p' "$0" >&2
   exit 2
   ;;
 esac
