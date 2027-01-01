@@ -99,7 +99,10 @@ finish() {
   if [ -n "${E2E_KEEP:-}" ]; then
     echo "==> the cluster is left running. kubectl --kubeconfig $E2E_KUBECONFIG reaches it, and $here/cluster.sh down removes it" >&2
   else
-    "$here/cluster.sh" down
+    # A cluster left behind slows every later run down, so it fails this one.
+    if ! "$here/cluster.sh" down && [ "$status" -eq 0 ]; then
+      status=1
+    fi
     rm -f "$E2E_KUBECONFIG"
     rmdir "$work" 2>/dev/null || true
   fi
