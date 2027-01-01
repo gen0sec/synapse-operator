@@ -105,6 +105,55 @@ func TestProxy_FollowsItsInputs(t *testing.T) {
 		return ""
 	})
 
+	// The same for the Secret of a telemetry header.
+	e.edit(p, proxyOTLP(secretHeader("authorization", "otlp")))
+	condition("a missing header Secret is reported", ConditionConfigValid, ReasonSecretNotFound)
+	before := e.configSecretName()
+	token := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "otlp"}, Data: map[string][]byte{"authorization": []byte("Bearer t-1")}}
+	e.create(token)
+	mounts := func(old *string) func(*appsv1.Deployment) string {
+		return func(d *appsv1.Deployment) string {
+			if got := volumeNamed(t, d, "config").Secret.SecretName; got == *old {
+				return "the pods still mount " + got
+			}
+			return ""
+		}
+	}
+	deployment("the header Secret's arrival is applied", mounts(&before))
+	before = e.configSecretName()
+	token.Data["authorization"] = []byte("Bearer t-2")
+	if err := e.k8s.Update(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	deployment("a rotated header rolls the pods", mounts(&before))
+
+	// And for each Secret of the captcha keys.
+	e.edit(p, proxyCaptcha(func(c *synapsev1alpha1.ProxyCaptchaSpec) {
+		c.SiteKeySecretRef.Name, c.SecretKeySecretRef.Name, c.JWTSecretSecretRef.Name = "captcha-site", "captcha-key", "captcha-jwt"
+	}))
+	condition("a missing captcha Secret is reported", ConditionConfigValid, ReasonSecretNotFound)
+	before = e.configSecretName()
+	captcha := []struct{ name, key, rotated string }{
+		{"captcha-site", "site", "site-def"},
+		{"captcha-key", "secret", "sk-456"},
+		{"captcha-jwt", "jwt", "rotated-0123456789abcdef0123456789"},
+	}
+	secrets := make([]*corev1.Secret, len(captcha))
+	for i, c := range captcha {
+		secrets[i] = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: c.name},
+			Data: map[string][]byte{c.key: []byte(captchaData()[c.key])}}
+		e.create(secrets[i])
+	}
+	deployment("the captcha Secrets' arrival is applied", mounts(&before))
+	for i, c := range captcha {
+		before = e.configSecretName()
+		secrets[i].Data[c.key] = []byte(c.rotated)
+		if err := e.k8s.Update(ctx, secrets[i]); err != nil {
+			t.Fatal(err)
+		}
+		deployment("a rotated "+c.name+" rolls the pods", mounts(&before))
+	}
+
 	e.edit(p, func(s *synapsev1alpha1.SynapseProxySpec) {
 		replicas := int32(3)
 		s.Replicas = &replicas

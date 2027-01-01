@@ -256,6 +256,31 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
   - **`spec.proxyProtocol.trustedSources` names the peers whose header is accepted:** IP addresses or CIDRs, at most 64, and it needs `enabled: true`. It takes Synapse 0.8.11 or newer. From 0.8.11 Synapse ignores the header from every peer that is not listed, and with no list from all of them, so the proxy sees the load balancer's address. An enabled proxy with no sources is not refused, because that would break existing objects at upgrade. It raises a Warning event, `ProxyProtocolUntrusted`, when the proxy enters that state; the next bullet describes the condition behind it. The list is not copied from `trustedProxies`: that one names the layer 7 hops that forward a client address, this one the layer 4 peers that send the header. A change rolls the pods, as any config change does.
   - **The `ProxyProtocolTrusted` condition says when the trust is wrong.** It is `False` with `NoTrustedSources` while the protocol is on and the list is empty, and with `TrustsEveryPeer` when an entry has prefix length 0 (`0.0.0.0/0`, `::/0`): Synapse accepts it, but then any client can forge its address with a PROXY protocol header. The condition is absent otherwise. Each time an object enters one of these states it gets a Warning event, `ProxyProtocolUntrusted` or `ProxyProtocolTrustsAll`. An object that was already in the state when the operator was upgraded is reported on its next reconcile.
 - **`spec.config` takes the Synapse settings that have no field.** A key the operator owns, such as `mode` or the listeners, is refused there and reported in the `ConfigValid` condition; it is never silently overridden. An invalid configuration changes nothing that is running.
+- **`spec.telemetry.otlp` sets where the proxy sends its telemetry, and the headers it sends.** It takes the same fields as [the agent's OTLP export](#otlp-export). A header takes its value from `value` or from a Secret, never both. Use a Secret for a credential.
+  - The Secret key holds the whole header value, `Bearer ` included. It MUST be in the proxy's namespace. Surrounding whitespace is trimmed.
+  - The operator writes the value into the proxy's configuration Secret. Whoever may read that Secret can read it.
+  - A missing Secret or key, or an empty value, is reported in the `ConfigValid` condition. Nothing that is running changes.
+  - A change to the Secret rolls the pods.
+  - `headers` needs `endpoint`. A name MUST NOT appear twice, whatever its case. There are at most 16 headers.
+  - While `spec.telemetry.otlp` is set, `spec.config` MUST NOT set `telemetry.otlp`. Other `telemetry` keys stay yours.
+- **`spec.captcha` sets the provider and the keys of the captcha challenge.** `provider` is `hcaptcha`, `recaptcha`, `turnstile` or `prosopo`, and has no default. Synapse needs the site key, the secret key and the JWT secret: without all three it runs without captcha.
+
+  ```yaml
+  spec:
+    captcha:
+      provider: turnstile
+      siteKey: <public site key>
+      secretKeySecretRef: {name: captcha, key: secret-key}
+      jwtSecretSecretRef: {name: captcha, key: jwt-secret}
+  ```
+
+  - Set exactly one of `siteKey` and `siteKeySecretRef`.
+  - The JWT secret signs the token of a visitor who solved the captcha. It MUST be at least 32 characters. A new one makes visitors solve the captcha again.
+  - A Secret MUST be in the proxy's namespace. Surrounding whitespace is trimmed. A value MUST be one line.
+  - The operator writes the values into the proxy's configuration Secret. Whoever may read that Secret can read them.
+  - A missing Secret or key, or a value the operator refuses, is reported in the `ConfigValid` condition. Nothing that is running changes.
+  - A change to a Secret rolls the pods.
+  - While `spec.captcha` is set, `spec.config` MUST NOT set `proxy.captcha.enabled`, `provider`, `site_key`, `secret_key`, `jwt_secret`, `secret_key_file` or `jwt_secret_file`. `token_ttl`, `cache_ttl`, `one_shot` and `verify_url` stay yours. Without `spec.captcha`, all of them are yours.
 - **Certificates come from the Ingresses' TLS Secrets,** for example from cert-manager. Synapse's built-in ACME client is not used. A certificate for a concrete host is stored as `<host>.crt` and `<host>.key`; one for a wildcard or no host as `<namespace>_<secret>.crt` and `.key`. A host named `cert`, `chain`, `fullchain` or `default` is stored the same way: Synapse names a file of the first three after its directory, and `default` is what a config written for an older operator may still name as its default certificate. The operator's own default certificate is `_default`, which no host can take. A custom `proxy.default_certificate` SHOULD name `_default` or a `<namespace>_<secret>` stem. A name longer than 249 characters is cut to 232 and followed by `_` and 16 hex digits of its hash, so that it fits a Secret key and a file name.
 - **The proxy has a default certificate of its own.** The operator generates a self-signed one (CN `synapse-default`, no SANs, valid for a year) and stores it as `_default.crt` and `_default.key` beside the others. It is generated again only when it is missing, unparseable or within 30 days of expiry. A `SynapseProxy` serves it by default (`proxy.default_certificate: _default`; `spec.config` can name another). With `--ingress-mode`, the config is yours: set `default_certificate: _default` in it, or Synapse serves whichever certificate it reads first, which can be any tenant's. A client that sends no SNI, or a name no certificate matches, gets this certificate and sees it as untrusted.
 - **Ingresses and, where its CRDs are installed, the Gateway API.** See [below](#gateway-api-for-a-synapseproxy) for what of it is served.
@@ -277,17 +302,19 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
 
 ### Configuration check
 
-Before a configuration reaches the Deployment, the operator runs the proxy's own image with `synapse --check-config` against it, in a Job. The Job mounts the same rendered configuration as the workload, API key included, and an empty routes file. It has no certificates, no sticky-session key and no data directory. It runs as a non-root user with a read-only root filesystem and no capabilities. The image MUST be Synapse 0.8.9 or newer; an older one has no such flag, and the check cannot run.
+Before a configuration reaches the Deployment, the operator runs the proxy's own image with `synapse --check-config` against it, in a Job. The Job mounts the same rendered configuration as the workload, API key, OTLP header values and captcha keys included, and an empty routes file. It has no certificates, no sticky-session key and no data directory. It runs as a non-root user with a read-only root filesystem and no capabilities. With `spec.volumes` set it runs as root, as the proxy does, and also gets [some of those volumes](#extra-proxy-volumes). The image MUST be Synapse 0.8.9 or newer; an older one has no such flag, and the check cannot run.
 
 `spec.configCheck.policy` says what to do when the check gives no answer:
 
-| Policy | Check could not run (Jobs forbidden, no verdict in 120 s, any exit code but 0 and 1) |
+| Policy | Check could not run (Jobs forbidden, the check Job refused by the API server, no verdict in 120 s, any exit code but 0 and 1) |
 | --- | --- |
 | `IfPossible` (default) | The configuration is applied, with a Warning event `CheckConfigNotRun`. |
 | `Required` | The configuration is held, with `ConfigValid` Unknown and reason `CheckConfigNotRun`, and after 5 minutes a new Job replaces the one that gave no answer, and runs the check again. |
 | `Off` | No Job is created. |
 
-Whatever the policy, a refusal (exit 1) holds the configuration: `ConfigValid` is False with reason `CheckConfigFailed` and Synapse's error lines, with the API key redacted. A check still running holds it with reason `CheckPending`, and an image that cannot be pulled with `CheckImageNotPulled`. A held configuration leaves the running Deployment and its configuration Secret as they are, and nothing is pruned.
+There is one exception under `IfPossible`: when the API server refuses the check Job, the configuration is held as under `Required`, because the workload is built from the same spec. A change to the spec runs the check again at once.
+
+Whatever the policy, a refusal (exit 1) holds the configuration: `ConfigValid` is False with reason `CheckConfigFailed` and Synapse's error lines, with the API key, the OTLP header values and the captcha keys redacted. A check still running holds it with reason `CheckPending`, and an image that cannot be pulled with `CheckImageNotPulled`. A held configuration leaves the running Deployment and its configuration Secret as they are, and nothing is pruned.
 
 A check is valid for one image and one configuration. `status.configCheck` records which, and its result, so a finished check is not run again once its Job is gone. A newer spec replaces a check still running for an older one. An image that cannot be pulled keeps that verdict after the Job's deadline has removed its pod.
 
@@ -300,16 +327,52 @@ By default a change to an Ingress or Gateway is written to `<name>-upstreams` wi
 - **Every routes change waits for the check.** On the P25 measurements (one machine, k3s in Docker) the median was about 3.5 s from the edit to the verdict, and the worst case 6.4 s. That is the delay each change gets with the opt-in on, and it is not a promise for another cluster.
 - **A refusal keeps the routes that run.** The candidate is not written, nothing about it is announced, and the proxy controller sets `RoutesValid` to False with reason `CheckConfigFailed` and Synapse's message. A Warning event `CheckConfigFailed` goes on the `SynapseProxy`, once per verdict. A later good change is checked and written as usual. Changes that arrive together are checked as one: a newer candidate replaces the Job of an older one.
 - **The objects of a refused change are warned.** The Ingress or HTTPRoute whose route or host is in the refused candidate, and not in the routes in use, gets a Warning `RoutesChangeRefused`, once per verdict. It names that object's own hosts and points to the `RoutesValid` condition of the `SynapseProxy`. It never carries Synapse's message, which can name other tenants. No object is warned when more than 20 changed, when the routes in use were refused, or when the change cannot be attributed to an object: a removed route, or a change of a proxy-wide setting.
-- **The policy is the one of the [configuration check](#configuration-check).** Under `IfPossible` a check that gives no answer lets the routes through with a Warning `CheckConfigNotRun`, and `RoutesValid` is Unknown. It is asked again on the next change. Under `Required` the routes are held and the check is retried every 5 minutes.
+- **The policy is the one of the [configuration check](#configuration-check).** Under `IfPossible` a check that gives no answer, a refused check Job included, lets the routes through with a Warning `CheckConfigNotRun`, and `RoutesValid` is Unknown. It is asked again on the next change. Under `Required` the routes are held and the check is retried every 5 minutes.
 - **Only the first routes file is not checked.** While neither `<name>-upstreams` nor the proxy's Deployment exists, the file is written at once with a Warning `RoutesNotChecked`: the proxy waits for its routes, so holding them would hold it for ever. After that, a missing Deployment (with routes present), a missing configuration Secret or a missing sticky-session Secret lets the routes through unchecked under `IfPossible` and holds them under `Required`, retried every 10 seconds. A missing `<name>-upstreams` with a Deployment is checked as usual. A missing API key Secret does not stop the check: the key is only redacted from Synapse's message.
 - **A hold is visible.** A routes change held without a verdict (the image cannot be pulled, the check could not run under `Required`, a Secret is missing) is a Warning on the `SynapseProxy` once, and `RoutesValid` is `Unknown` with that reason and message, also in `status.routesCheck.reason`.
-- **A verdict is for one proxy configuration.** It is keyed on the image, the candidate and the configuration Secret the check mounts. A change to the proxy's configuration checks the held routes again.
+- **A verdict is for one proxy configuration.** It is keyed on the image, the candidate, the configuration Secret the check mounts and, when `spec.volumes` is set, the volumes and mounts. A change to the proxy's configuration checks the held routes again.
 - **Held routes are not reported as programmed.** While a change is held, the statuses of a Gateway and an HTTPRoute that already have one are left as they were, as the routes that run are the old ones. A new Gateway shows `Programmed=False` with the reason `RoutesHeld`.
 - **The check pod can read the sticky-session key,** but only when the candidate routes use sticky sessions. This widens the rule that the check pod holds no sticky-session key, under this opt-in only. The Secret is mounted with its default mode, which every user can read, as the check pod runs as a non-root user with no group the file could belong to.
 - **The check pod sees the certificate names, not the certificates.** Synapse 0.8.11 refuses a `tls.terminate.cert` that the certificates directory does not provide, and it looks at file names only. So the check pod gets an empty file for each key of `<name>-certs` at `/etc/synapse/certs`, carried in the check's own ConfigMap. No certificate or private key is copied, and that Secret is not mounted. A certificate added or removed checks the routes again; a pass recorded for routes that already run stays until the new check returns. A missing `<name>-certs` Secret is treated as a missing input, like the configuration Secret.
 - **No per-object Warnings yet.** A refusal is reported on the `SynapseProxy`, not on the Ingress or Gateway that caused it.
 
 `RoutesValid` appears on the `SynapseProxy` only while `spec.configCheck.routes` is set and a verdict is recorded in `status.routesCheck`. It is `True` (`RoutesChecked`) after a pass, `False` (`CheckConfigFailed`) for a refusal and `Unknown` for a change applied without a check (`CheckConfigNotRun`) or held without a verdict. A pass, or an unknown verdict from a check that could not run, stays while the routes it is about are the ones that run. A write without any check clears the condition. It goes when another change is checked or the opt-in is removed.
+
+### Extra proxy volumes
+
+`spec.volumes` and `spec.volumeMounts` add volumes to the proxy pod. The volumes follow the operator's own in the pod. The mounts go into the Synapse container, in spec order. Each list takes at most 16 entries. Volumes are keyed by `name` and mounts by `mountPath`, so one volume MAY be mounted at several paths, and two mounts on one path are refused when you create the resource.
+
+```yaml
+spec:
+  volumes:
+    - name: rules
+      configMap:
+        name: my-rules
+  volumeMounts:
+    - name: rules
+      mountPath: /etc/synapse/rules
+      readOnly: true
+```
+
+A `hostPath` mount gives the proxy pod access to the node's files. The pod is privileged and runs as root, so whoever may create or change a `SynapseProxy` can read and change what the mount holds.
+
+The operator refuses the spec with `ConfigValid=False`, reason `InvalidVolumes`, when:
+
+- a volume name is not a DNS label, or a volume sets no source or more than one;
+- a volume is named `config`, `upstreams`, `certs`, `sticky-key`, `data` or `cert-names`, which the operator uses;
+- a mount names a volume that `spec.volumes` does not hold;
+- a mount path is not absolute, or equals, contains or lies inside `/etc/synapse/config`, `/etc/synapse/upstreams`, `/etc/synapse/certs`, `/etc/synapse/sticky` or `/var/lib/synapse`;
+- a mount sets `subPath` or `subPathExpr`. Kubelet does not refresh such a mount.
+
+The message names the entry. What runs is left as it is.
+
+Adding, removing or changing a volume or a mount changes the pod template, so it rolls the pods. The operator does not check the volume sources. A missing ConfigMap or Secret keeps the pod from starting.
+
+The [configuration check](#configuration-check), the [routes check](#checking-routes-changes) and the tenant response pages check get the ConfigMap, Secret and projected volumes, read-only. They run as root while `spec.volumes` is set, still with no capabilities. A projected volume is mirrored without its other sources, such as a service account token. The check cannot mount any other volume, such as a `hostPath`, an `emptyDir`, a persistent volume claim or a CSI volume, and a projected volume that lost a source counts as one. While such a volume is mounted, a refusal by Synapse is no verdict, since the missing files may be its cause. **Under the default policy, `IfPossible`, the refused configuration or routes file is then applied with only a `CheckConfigNotRun` warning.** If you mount such a volume, you SHOULD set `spec.configCheck.policy: Required`, which holds it instead. The tenant response pages check does not depend on the policy: pages that never passed stay unused and are checked again later, and pages that passed before stay in use.
+
+While the operator refuses `spec.volumes`, the routes and tenant response pages checks mount none of them. If the spec mounts any, a refusal is no verdict either.
+
+A change to the content of a mounted volume does not run a check again. A change to the `SynapseProxy` spec runs a refused configuration check again, even when the configuration is the same. It does not by itself run a refused [routes check](#checking-routes-changes) or tenant pages check again. Each of those runs again after a change to the image, the proxy's configuration, the mounted volumes or their mounts. The routes check also runs again when the routes or the certificate file names change, and the tenant pages check when the pages of that tenant change.
 
 ### Custom response pages
 
@@ -334,7 +397,7 @@ Synapse ships reference templates in `crates/synapse-waf/templates/response_page
 - **The templates travel in the routes ConfigMap `<name>-upstreams`,** as `page.global.<page>.<html|json|txt>`, beside `upstreams.yaml`. Synapse reloads a template when it changes, so an edit rolls no pod and leaves `upstreams.yaml` as it was. A change of the `csp` settings or of the set of pages changes `upstreams.yaml`, which Synapse reloads as well.
 - **A set is served only after the configuration check passed it.** The check Job compiles the set from a copy of the routes file that holds the pages, and its key includes the content of every file. Only a set that passed is copied to `<name>-response-pages`, which the operator owns and no pod mounts. The routes controller reads that copy and never your ConfigMap. A refused or unchecked edit leaves the set that passed in place.
 - **A passed set waits for an image rollout.** When the edit changes the image, or pods of another image still run, the copy is written only once the Deployment has rolled out; until then the previous set stays. A stuck image rollout holds new pages until it completes. A page-only edit with an unchanged image is accepted at once, whatever state the pods are in.
-- **When the check cannot run** under `IfPossible`, the configuration applies and the new pages are held, with the `CheckConfigNotRun` warning. A held set is checked again every 5 minutes. The retry holds nothing but the pages, and a later pass accepts them. With no access to Jobs the pages are never applied: fix the role and restart the operator, or set the policy to `Off`. Under `Required` the whole configuration is held.
+- **When the check cannot run** under `IfPossible`, the configuration applies and the new pages are held, with the `CheckConfigNotRun` warning. A held set is checked again every 5 minutes. The retry holds nothing but the pages, and a later pass accepts them. With no access to Jobs the pages are never applied: fix the role and restart the operator, or set the policy to `Off`. Under `Required`, or when the API server refuses the check Job, the whole configuration is held.
 - **With `spec.configCheck.policy: Off` the pages are served unchecked.** Check them by hand first, with `synapse --check-config --upstream-conf <routes file>`, against a routes file that holds the `response_pages` block.
 - **Unsetting `spec.responsePages` stops the pages.** The copy is emptied, and the routes ConfigMap loses its `page.*` keys. Keys that are not the operator's are left alone.
 - **The routes ConfigMap counts the page files** towards its size limit. When the routes, the CA files and the pages do not fit, the pages are dropped first, with a `ResponsePagesTooLarge` warning on the proxy, and Synapse serves its built-in pages. The CA files are dropped only if the routes still do not fit. A `<name>-response-pages` ConfigMap that is not the operator's is left alone while no pages are set; with pages set, it gives `NameCollision`. Older modes that render no routes ConfigMap serve no pages.
@@ -572,7 +635,7 @@ Where the `SynapseProxy` controller is installed too, `config/proxy-controller` 
 
 Before a configuration that restarts the pods reaches the agent's Secret and DaemonSet, the operator runs the agent's own image with `synapse --check-config` against it, in a Job. The image MUST be Synapse 0.8.9 or newer.
 
-`spec.configCheck.policy` and `status.configCheck` work as for a [`SynapseProxy`](#configuration-check): `IfPossible` (default), `Required` and `Off`, and the same reasons on `ConfigValid`. A refusal holds the configuration, and the running DaemonSet and its Secret are left as they are.
+`spec.configCheck.policy` and `status.configCheck` work as for a [`SynapseProxy`](#configuration-check): `IfPossible` (default), `Required` and `Off`, and the same reasons on `ConfigValid`. A refusal holds the configuration, and the running DaemonSet and its Secret are left as they are. So does a check Job that the API server refuses, under `IfPossible` too, with the reason `CheckConfigNotRun`.
 
 - **It is not a canary.** The Job runs without the host. It does not mount `hostPath` volumes, which includes the baseline and the EVE log, and it has no host network or PID, no privilege and no capabilities. A failure that is specific to a node (a missing device, an interface that does not exist, a kernel without XDP) is not found by it, and still stalls the roll at the first node.
 - **The check pod runs as root with no capabilities,** like the agent reads its files: a `*_file` secret that only root can read is then read as it is by the agent. The root filesystem is read-only and privilege escalation is off. In a namespace whose Pod Security level is `restricted`, the pod is refused admission, so the check gets no verdict and does not run. `IfPossible` applies the configuration with the `CheckConfigNotRun` warning while `Required` holds it.

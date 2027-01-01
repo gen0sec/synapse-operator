@@ -110,7 +110,8 @@ func routesCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, apiKey string
 	in.Part = proxyPartRoutesCheck
 	// The mounted config Secret is named after its content, so a change to
 	// the proxy's configuration is a new key.
-	in.ConfigHash = c.hash() + ":" + secretName
+	_, _, _, mountsSuffix := proxyCheckMounts(&p.Spec)
+	in.ConfigHash = c.hash() + ":" + secretName + mountsSuffix
 	in.RetryNotRun = true
 	data := c.checkData()
 	in.Companion = func(m metav1.ObjectMeta) client.Object {
@@ -322,6 +323,9 @@ func (g *routesGate) Check(ctx context.Context, c routesCandidate) (bool, error)
 		}
 		if err != nil {
 			return false, err
+		}
+		if name == secretName {
+			redact = append(redact, proxyConfigRedactions(s.Data[proxyConfigKey])...)
 		}
 		if name == proxyStickyKeyName(p) {
 			if k := s.Data[proxyStickyKey]; len(k) > 0 {

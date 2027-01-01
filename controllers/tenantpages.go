@@ -51,6 +51,8 @@ type tenantEntry struct {
 	// NotRunKey is the key of a check that did not run while the entry stays
 	// Passed for an older key. It is internal to the ledger.
 	NotRunKey string `json:"notRunKey,omitempty"`
+	// NotRunPod is the pod hash of the check that did not run.
+	NotRunPod string `json:"notRunPod,omitempty"`
 }
 
 // tenantLedger maps namespace/name of a tenant ConfigMap to its entry.

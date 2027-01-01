@@ -1719,7 +1719,7 @@ spec:
                               properties:
                                 secretKeyRef:
                                   description: |-
-                                    SecretKeyRef names a Secret key, in the agent's namespace, that holds
+                                    SecretKeyRef names a Secret key, in the resource's namespace, that holds
                                     the whole header value.
                                   properties:
                                     key:

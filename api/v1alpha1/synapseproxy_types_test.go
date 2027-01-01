@@ -188,6 +188,33 @@ func TestSynapseProxy_ServerBoundsAreAccepted(t *testing.T) {
 	mustCreate(t, p)
 }
 
+func TestSynapseProxy_VolumesAreAccepted(t *testing.T) {
+	p := validProxy()
+	p.Spec.Volumes = []corev1.Volume{
+		{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/run/synapse"}}},
+		{Name: "rules", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "my-rules"}}}},
+	}
+	p.Spec.VolumeMounts = []corev1.VolumeMount{
+		{Name: "host", MountPath: "/run/synapse"},
+		{Name: "rules", MountPath: "/etc/synapse/rules"},
+		{Name: "rules", MountPath: "/etc/synapse/rules-again"},
+	}
+	mustCreate(t, p)
+	if len(p.Spec.Volumes) != 2 || len(p.Spec.VolumeMounts) != 3 {
+		t.Errorf("volumes = %d, mounts = %d, want 2 and 3 kept", len(p.Spec.Volumes), len(p.Spec.VolumeMounts))
+	}
+}
+
+func emptyVolumes(n int) []corev1.Volume {
+	volumes := make([]corev1.Volume, n)
+	for i := range volumes {
+		volumes[i] = corev1.Volume{Name: fmt.Sprintf("v%d", i),
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	}
+	return volumes
+}
+
 func TestSynapseProxy_ResponsePageSetsAreAccepted(t *testing.T) {
 	p := validProxy()
 	p.Spec.ResponsePages = setsWith("strict", "a", strings.Repeat("b", 63))
@@ -482,6 +509,27 @@ func TestSynapseProxy_Rejects(t *testing.T) {
 		{"a config that is not an object",
 			func(p *v1alpha1.SynapseProxy) { p.Spec.Config = &runtime.RawExtension{Raw: []byte(`"mode: proxy"`)} },
 			"spec.config"},
+		{"two volumes with one name",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Volumes = append(emptyVolumes(1), emptyVolumes(1)...) },
+			"Duplicate value"},
+		{"two mounts at one path",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.Volumes = emptyVolumes(2)
+				p.Spec.VolumeMounts = []corev1.VolumeMount{{Name: "v0", MountPath: "/mnt/a"}, {Name: "v1", MountPath: "/mnt/a"}}
+			},
+			"Duplicate value"},
+		{"17 volumes",
+			func(p *v1alpha1.SynapseProxy) { p.Spec.Volumes = emptyVolumes(17) },
+			"spec.volumes"},
+		{"17 volume mounts",
+			func(p *v1alpha1.SynapseProxy) {
+				p.Spec.Volumes = emptyVolumes(1)
+				for i := range 17 {
+					p.Spec.VolumeMounts = append(p.Spec.VolumeMounts,
+						corev1.VolumeMount{Name: "v0", MountPath: fmt.Sprintf("/mnt/%d", i)})
+				}
+			},
+			"spec.volumeMounts"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1079,4 +1127,141 @@ func TestSynapseProxy_TenantConfigMapsOffNeedsNoRoutesCheck(t *testing.T) {
 	p := withTenantPages(nil)
 	p.Spec.ResponsePages.AllowTenantConfigMaps = false
 	mustCreate(t, p)
+}
+
+func proxyOTLP(endpoint string, headers ...v1alpha1.OTLPHeader) func(*v1alpha1.SynapseProxy) {
+	return func(p *v1alpha1.SynapseProxy) {
+		p.Spec.Telemetry = &v1alpha1.ProxyTelemetrySpec{OTLP: &v1alpha1.OTLPSpec{Endpoint: endpoint, Headers: headers}}
+	}
+}
+
+func TestSynapseProxy_AcceptsOTLPHeaders(t *testing.T) {
+	p := validProxy()
+	proxyOTLP("https://collector.example.test",
+		v1alpha1.OTLPHeader{Name: "x-tenant", Value: "blue"},
+		otlpSecretHeader("authorization"))(p)
+	mustCreate(t, p)
+	if p.Spec.Telemetry == nil || p.Spec.Telemetry.OTLP == nil || len(p.Spec.Telemetry.OTLP.Headers) != 2 {
+		t.Errorf("spec.telemetry = %+v, want it kept", p.Spec.Telemetry)
+	}
+
+	bare := validProxy()
+	proxyOTLP("https://collector.example.test")(bare)
+	mustCreate(t, bare)
+}
+
+func TestSynapseProxy_RejectsOTLPHeaders(t *testing.T) {
+	const url = "https://collector.example.test"
+	both := otlpSecretHeader("authorization")
+	both.Value = "Bearer x"
+	cases := map[string]struct {
+		mutate func(*v1alpha1.SynapseProxy)
+		want   string
+	}{
+		"value and valueFrom": {proxyOTLP(url, both), "exactly one of value and valueFrom"},
+		"neither value nor valueFrom": {proxyOTLP(url, v1alpha1.OTLPHeader{Name: "authorization"}),
+			"exactly one of value and valueFrom"},
+		"a name used twice": {proxyOTLP(url, otlpSecretHeader("authorization"),
+			v1alpha1.OTLPHeader{Name: "authorization", Value: "x"}), "header names must be unique"},
+		"a name used twice in another case": {proxyOTLP(url, otlpSecretHeader("authorization"),
+			v1alpha1.OTLPHeader{Name: "Authorization", Value: "x"}), "header names must be unique"},
+		"headers without an endpoint": {proxyOTLP("", otlpSecretHeader("authorization")),
+			"headers needs endpoint"},
+		"an empty name": {proxyOTLP(url, v1alpha1.OTLPHeader{Value: "x"}), "spec.telemetry.otlp.headers[0].name"},
+		"a secretKeyRef without a key": {proxyOTLP(url, v1alpha1.OTLPHeader{Name: "a", ValueFrom: &v1alpha1.OTLPHeaderSource{
+			SecretKeyRef: v1alpha1.SecretKeyReference{Name: "otlp"}}}), "secretKeyRef.key"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			c.mutate(p)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want Invalid with %q", err, c.want)
+			}
+		})
+	}
+}
+
+func withCaptcha(mutate ...func(*v1alpha1.ProxyCaptchaSpec)) func(*v1alpha1.SynapseProxy) {
+	return func(p *v1alpha1.SynapseProxy) {
+		c := &v1alpha1.ProxyCaptchaSpec{
+			Provider:           "turnstile",
+			SiteKey:            "site-key",
+			SecretKeySecretRef: v1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
+			JWTSecretSecretRef: v1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
+		}
+		for _, m := range mutate {
+			m(c)
+		}
+		p.Spec.Captcha = c
+	}
+}
+
+func siteKeyFromSecret(c *v1alpha1.ProxyCaptchaSpec) {
+	c.SiteKey, c.SiteKeySecretRef = "", &v1alpha1.SecretKeyReference{Name: "captcha", Key: "site"}
+}
+
+func TestSynapseProxy_AcceptsCaptcha(t *testing.T) {
+	for name, mutate := range map[string]func(*v1alpha1.SynapseProxy){
+		"an inline site key":     withCaptcha(),
+		"a site key in a Secret": withCaptcha(siteKeyFromSecret),
+		"hcaptcha":               withCaptcha(func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "hcaptcha" }),
+		"recaptcha":              withCaptcha(func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "recaptcha" }),
+		"prosopo":                withCaptcha(func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "prosopo" }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			mutate(p)
+			mustCreate(t, p)
+			if p.Spec.Captcha == nil || p.Spec.Captcha.JWTSecretSecretRef.Key != "jwt" {
+				t.Errorf("spec.captcha is %+v", p.Spec.Captcha)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_RejectsCaptcha(t *testing.T) {
+	const oneSiteKey = "exactly one of siteKey and siteKeySecretRef"
+	cases := map[string]struct {
+		mutate func(*v1alpha1.ProxyCaptchaSpec)
+		want   string
+	}{
+		"both site keys": {func(c *v1alpha1.ProxyCaptchaSpec) {
+			c.SiteKeySecretRef = &v1alpha1.SecretKeyReference{Name: "captcha", Key: "site"}
+		}, oneSiteKey},
+		"no site key": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SiteKey = "" }, oneSiteKey},
+		"a long site key": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SiteKey = strings.Repeat("k", 257) },
+			"spec.captcha.siteKey"},
+		"no provider":         {func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "" }, "spec.captcha.provider"},
+		"an unknown provider": {func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "friendlycaptcha" }, "spec.captcha.provider"},
+		"a provider in capitals": {func(c *v1alpha1.ProxyCaptchaSpec) { c.Provider = "Turnstile" },
+			"spec.captcha.provider"},
+		"a secret key ref without a key": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef.Key = "" },
+			"spec.captcha.secretKeySecretRef.key"},
+		"a jwt ref without a name": {func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef.Name = "" },
+			"spec.captcha.jwtSecretSecretRef.name"},
+		"a site key ref without a key": {func(c *v1alpha1.ProxyCaptchaSpec) {
+			siteKeyFromSecret(c)
+			c.SiteKeySecretRef.Key = ""
+		}, "spec.captcha.siteKeySecretRef.key"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			withCaptcha(c.mutate)(p)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want Invalid with %q", err, c.want)
+			}
+		})
+	}
 }

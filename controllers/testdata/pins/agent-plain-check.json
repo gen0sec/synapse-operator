@@ -1,0 +1,123 @@
+{
+  "job": {
+    "kind": "Job",
+    "apiVersion": "batch/v1",
+    "metadata": {
+      "name": "node-agent-chk-b7ae7352",
+      "namespace": "synapse-os",
+      "labels": {
+        "app.kubernetes.io/managed-by": "synapse-operator",
+        "synapse.gen0sec.com/check-for": "node-agent",
+        "synapse.gen0sec.com/part": "check"
+      },
+      "annotations": {
+        "synapse.gen0sec.com/check-candidate": "4b7b7a638fe0269e2201614c7aa70cd4a02b1564d5fd2798a11bbd11d3d204d3",
+        "synapse.gen0sec.com/check-key": "b7ae735211e638c306ceedc011b2e351d068dbd9adedbc509311502bc3431901",
+        "synapse.gen0sec.com/check-pod": "0bf3e7e4e50769ead894c3e17499fd44ed633ef370f970795421eeab28d1c9ad"
+      },
+      "ownerReferences": [
+        {
+          "apiVersion": "synapse.gen0sec.com/v1alpha1",
+          "kind": "SynapseAgent",
+          "name": "node-agent",
+          "uid": "uid-agent",
+          "controller": true,
+          "blockOwnerDeletion": true
+        }
+      ]
+    },
+    "spec": {
+      "activeDeadlineSeconds": 600,
+      "backoffLimit": 0,
+      "template": {
+        "metadata": {
+          "labels": {
+            "app.kubernetes.io/managed-by": "synapse-operator",
+            "synapse.gen0sec.com/check-for": "node-agent",
+            "synapse.gen0sec.com/part": "check"
+          }
+        },
+        "spec": {
+          "volumes": [
+            {
+              "name": "config",
+              "secret": {
+                "secretName": "node-agent-chk-b7ae7352"
+              }
+            }
+          ],
+          "containers": [
+            {
+              "name": "synapse",
+              "image": "example.test/synapse:1.0.0",
+              "args": [
+                "--config",
+                "/etc/synapse/config/config.yaml",
+                "--check-config"
+              ],
+              "env": [
+                {
+                  "name": "SYNAPSE_LOG_FORMAT",
+                  "value": "json"
+                },
+                {
+                  "name": "SYNAPSE_NODE_IP",
+                  "valueFrom": {
+                    "fieldRef": {
+                      "fieldPath": "status.hostIP"
+                    }
+                  }
+                }
+              ],
+              "resources": {},
+              "volumeMounts": [
+                {
+                  "name": "config",
+                  "readOnly": true,
+                  "mountPath": "/etc/synapse/config"
+                }
+              ],
+              "terminationMessagePolicy": "FallbackToLogsOnError",
+              "securityContext": {
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "privileged": false,
+                "runAsNonRoot": false,
+                "readOnlyRootFilesystem": true,
+                "allowPrivilegeEscalation": false,
+                "seccompProfile": {
+                  "type": "RuntimeDefault"
+                }
+              }
+            }
+          ],
+          "restartPolicy": "Never",
+          "nodeSelector": {
+            "kubernetes.io/os": "linux"
+          },
+          "automountServiceAccountToken": false,
+          "securityContext": {
+            "runAsUser": 0,
+            "runAsGroup": 0,
+            "runAsNonRoot": false,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "tolerations": [
+            {
+              "operator": "Exists"
+            }
+          ],
+          "enableServiceLinks": false
+        }
+      },
+      "ttlSecondsAfterFinished": 600
+    },
+    "status": {}
+  },
+  "key": "b7ae735211e638c306ceedc011b2e351d068dbd9adedbc509311502bc3431901"
+}

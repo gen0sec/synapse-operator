@@ -57,7 +57,7 @@ func TestAgentDaemonSet_EgressIDSEnv(t *testing.T) {
 // The hash keys the check verdict, so an agent without egress IDS keeps the
 // one it had.
 func TestAgentCheckInput_EgressIDSInConfigHash(t *testing.T) {
-	off := "rh/" + agentMountsHash(nil, nil, nil)
+	off := "rh/" + checkMountsHash(nil, nil, nil)
 	cases := map[string]struct {
 		spec func(*synapsev1alpha1.SynapseAgentSpec)
 		want string

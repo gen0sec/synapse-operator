@@ -85,6 +85,12 @@ const proxyFieldOwner = "synapse-operator"
 // comes from, so a change to that Secret finds the proxies that read it.
 const proxyAPIKeySecretIndex = "spec.platform.apiKeySecretRef.name"
 
+// proxyOTLPSecretIndex is the same for the Secrets of the OTLP headers.
+const proxyOTLPSecretIndex = "spec.telemetry.otlp.headers.valueFrom.secretKeyRef.name"
+
+// proxyCaptchaSecretIndex is the same for the Secrets of the captcha keys.
+const proxyCaptchaSecretIndex = "spec.captcha.secretRefs.name"
+
 // proxySnippetConfigMapIndex is the same for the ConfigMaps of spec.snippet.
 const proxySnippetConfigMapIndex = "spec.snippet.configMapRef.name"
 
@@ -184,7 +190,30 @@ func (r *SynapseProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy) (*proxyOutcome, error) {
 	o := &proxyOutcome{}
 
+	if message := validateProxyVolumes(&proxy.Spec); message != "" {
+		o.invalid(ReasonInvalidVolumes, message)
+		return o, nil
+	}
+
 	apiKey, reason, message, err := r.apiKey(ctx, proxy)
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
+	headerSecrets, reason, message, err := resolveOTLPHeaders(ctx, r.Client, proxy.Namespace, proxyOTLPSpec(&proxy.Spec))
+	if err != nil {
+		return nil, err
+	}
+	if reason != "" {
+		o.invalid(reason, message)
+		return o, nil
+	}
+
+	captchaSecrets, reason, message, err := resolveProxyCaptcha(ctx, r.Client, proxy.Namespace, proxy.Spec.Captcha)
 	if err != nil {
 		return nil, err
 	}
@@ -211,8 +240,8 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 		return o, nil
 	}
 
-	cfg, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxy, APIKey: apiKey,
-		AccessSnippetFiles: agentRuleFileNames(access), FlowSnippetFiles: agentRuleFileNames(flow)})
+	cfg, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxy, APIKey: apiKey, OTLPSecrets: headerSecrets,
+		CaptchaSecrets: captchaSecrets, AccessSnippetFiles: agentRuleFileNames(access), FlowSnippetFiles: agentRuleFileNames(flow)})
 	if len(errs) > 0 {
 		o.invalid(ReasonInvalidConfig, errs.ToAggregate().Error())
 		return o, nil
@@ -279,7 +308,7 @@ func (r *SynapseProxyReconciler) reconcile(ctx context.Context, proxy *synapsev1
 	if err := r.apply(ctx, secret); err != nil {
 		return nil, fmt.Errorf("apply %T %s: %w", secret, secret.GetName(), err)
 	}
-	held, checked, err := r.checkConfig(ctx, proxy, o, cfg.Hash, secret.Name, apiKey, pages)
+	held, checked, err := r.checkConfig(ctx, proxy, o, cfg, secret.Name, apiKey, pages)
 	if err != nil {
 		return nil, err
 	}
@@ -769,18 +798,35 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	// The Secret an API key comes from is the user's, not the proxy's, so it
-	// is found through the index rather than through ownership.
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseProxy{}, proxyOTLPSecretIndex,
+		func(obj client.Object) []string {
+			return otlpHeaderSecretNames(proxyOTLPSpec(&obj.(*synapsev1alpha1.SynapseProxy).Spec))
+		})
+	if err != nil {
+		return err
+	}
+	err = mgr.GetFieldIndexer().IndexField(context.Background(), &synapsev1alpha1.SynapseProxy{}, proxyCaptchaSecretIndex,
+		func(obj client.Object) []string {
+			return proxyCaptchaSecretNames(obj.(*synapsev1alpha1.SynapseProxy).Spec.Captcha)
+		})
+	if err != nil {
+		return err
+	}
+	// The Secrets of the API key, of the OTLP headers and of the captcha keys
+	// are the user's, not the proxy's, so they are found through an index
+	// rather than through ownership.
 	readers := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, secret client.Object) []reconcile.Request {
-		var proxies synapsev1alpha1.SynapseProxyList
-		if err := r.List(ctx, &proxies, client.InNamespace(secret.GetNamespace()),
-			client.MatchingFields{proxyAPIKeySecretIndex: secret.GetName()}); err != nil {
-			ctrl.LoggerFrom(ctx).Error(err, "list SynapseProxies reading a Secret")
-			return nil
-		}
-		reqs := make([]reconcile.Request, 0, len(proxies.Items))
-		for i := range proxies.Items {
-			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&proxies.Items[i])})
+		var reqs []reconcile.Request
+		for _, index := range []string{proxyAPIKeySecretIndex, proxyOTLPSecretIndex, proxyCaptchaSecretIndex} {
+			var proxies synapsev1alpha1.SynapseProxyList
+			if err := r.List(ctx, &proxies, client.InNamespace(secret.GetNamespace()),
+				client.MatchingFields{index: secret.GetName()}); err != nil {
+				ctrl.LoggerFrom(ctx).Error(err, "list SynapseProxies reading a Secret")
+				return nil
+			}
+			for i := range proxies.Items {
+				reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&proxies.Items[i])})
+			}
 		}
 		return reqs
 	})
@@ -846,12 +892,19 @@ func (r *SynapseProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // running Deployment stays as it is. checked is true when the response pages
 // of the candidate are cleared: they passed the check, or there is none to
 // run because the policy is Off or the controller has no checker.
-func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, hash, secretName, apiKey string, pages *responsePageSet) (held, checked bool, err error) {
+func (r *SynapseProxyReconciler) checkConfig(ctx context.Context, proxy *synapsev1alpha1.SynapseProxy, o *proxyOutcome, cfg ProxyConfigOutput, secretName, apiKey string, pages *responsePageSet) (held, checked bool, err error) {
 	if r.Checker == nil {
 		return false, true, nil
 	}
 	policy := checkPolicy(proxy.Spec.ConfigCheck)
-	d, err := decideCheck(ctx, r.Checker, proxyCheckInput(proxy, secretName, hash, apiKey, policy, pages), proxy.Status.ConfigCheck,
+	in := proxyCheckInput(proxy, secretName, cfg.Hash, apiKey, policy, pages)
+	in.Redact = proxyConfigRedactions(cfg.YAML)
+	in.HoldRefused = true
+	if len(proxy.Spec.Volumes)+len(proxy.Spec.VolumeMounts) > 0 {
+		// What a user volume holds can change under an unchanged key.
+		in.Generation = proxy.Generation
+	}
+	d, err := decideCheck(ctx, r.Checker, in, proxy.Status.ConfigCheck,
 		meta.FindStatusCondition(proxy.Status.Conditions, ConditionConfigValid))
 	if err != nil {
 		return false, false, err
@@ -962,7 +1015,7 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 	if pages != nil {
 		hash += ":" + pages.Hash()
 	}
-	return checkInput{
+	in := checkInput{
 		Owner: p, Kind: "SynapseProxy", Image: p.Spec.Image, ConfigHash: hash, APIKey: apiKey, Policy: policy,
 		RetryNotRun:      pages != nil,
 		ImagePullSecrets: p.Spec.ImagePullSecrets, NodeSelector: p.Spec.NodeSelector,
@@ -983,6 +1036,13 @@ func proxyCheckInput(p *synapsev1alpha1.SynapseProxy, secretName, hash, apiKey s
 		},
 		CompanionVolume: "upstreams", CompanionMountPath: path.Dir(proxyUpstreamsFile),
 	}
+	volumes, mounts, unmirrored, suffix := proxyCheckMounts(&p.Spec)
+	in.Volumes, in.Mounts = append(in.Volumes, volumes...), append(in.Mounts, mounts...)
+	in.Unmirrored = unmirrored
+	in.ConfigHash += suffix
+	// The proxy reads its files as root, so a check of them does too.
+	in.RunAsRoot = suffix != ""
+	return in
 }
 
 // stubRoutesData is the data of a stub routes ConfigMap: the template files of
