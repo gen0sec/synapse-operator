@@ -283,6 +283,30 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
   - A missing Secret or key, or a value the operator refuses, is reported in the `ConfigValid` condition. Nothing that is running changes.
   - A change to a Secret rolls the pods.
   - While `spec.captcha` is set, `spec.config` MUST NOT set `proxy.captcha.enabled`, `provider`, `site_key`, `secret_key`, `jwt_secret`, `secret_key_file` or `jwt_secret_file`. `token_ttl`, `cache_ttl`, `one_shot` and `verify_url` stay yours, and so does `base_url` unless `spec.captcha.baseURL` is set. Without `spec.captcha`, all of them are yours.
+
+  A `gen0sec` captcha with its keys from the platform needs Synapse 0.8.12 or newer. Put the platform API key in a Secret, for example with `kubectl create secret generic gen0sec-platform --from-file=api-key=<file>`:
+
+  ```yaml
+  spec:
+    image: <Synapse 0.8.12 or newer>
+    platform:
+      apiKeySecretRef: {name: gen0sec-platform, key: api-key}
+    captcha:
+      provider: gen0sec
+  ```
+
+  With your own keys, for example for a self-run capd, set all three and `baseURL`:
+
+  ```yaml
+  spec:
+    image: <Synapse 0.8.12 or newer>
+    captcha:
+      provider: gen0sec
+      baseURL: https://captcha.example.com
+      siteKeySecretRef: {name: captcha, key: site-key}
+      secretKeySecretRef: {name: captcha, key: secret-key}
+      jwtSecretSecretRef: {name: captcha, key: jwt-secret}
+  ```
 - **Certificates come from the Ingresses' TLS Secrets,** for example from cert-manager. Synapse's built-in ACME client is not used. A certificate for a concrete host is stored as `<host>.crt` and `<host>.key`; one for a wildcard or no host as `<namespace>_<secret>.crt` and `.key`. A host named `cert`, `chain`, `fullchain` or `default` is stored the same way: Synapse names a file of the first three after its directory, and `default` is what a config written for an older operator may still name as its default certificate. The operator's own default certificate is `_default`, which no host can take. A custom `proxy.default_certificate` SHOULD name `_default` or a `<namespace>_<secret>` stem. A name longer than 249 characters is cut to 232 and followed by `_` and 16 hex digits of its hash, so that it fits a Secret key and a file name.
 - **The proxy has a default certificate of its own.** The operator generates a self-signed one (CN `synapse-default`, no SANs, valid for a year) and stores it as `_default.crt` and `_default.key` beside the others. It is generated again only when it is missing, unparseable or within 30 days of expiry. A `SynapseProxy` serves it by default (`proxy.default_certificate: _default`; `spec.config` can name another). With `--ingress-mode`, the config is yours: set `default_certificate: _default` in it, or Synapse serves whichever certificate it reads first, which can be any tenant's. A client that sends no SNI, or a name no certificate matches, gets this certificate and sees it as untrusted.
 - **Ingresses and, where its CRDs are installed, the Gateway API.** See [below](#gateway-api-for-a-synapseproxy) for what of it is served.
