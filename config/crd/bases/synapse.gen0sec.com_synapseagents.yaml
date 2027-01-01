@@ -1401,6 +1401,12 @@ spec:
                 enum:
                 - linux
                 type: string
+              paused:
+                description: |-
+                  Paused stops the operator writing the config Secret, the ServiceAccount
+                  and the DaemonSet. The configuration is still rendered and checked, and
+                  IfPossible holds like Required. Objects that exist are left as they are.
+                type: boolean
               platform:
                 description: Platform connects the agent to the Gen0Sec platform.
                 properties:
