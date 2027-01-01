@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -47,8 +48,8 @@ func resolveProxyCaptcha(ctx context.Context, c client.Reader, namespace string,
 		into *string
 	}{
 		{"siteKeySecretRef", captcha.SiteKeySecretRef, &values.SiteKey},
-		{"secretKeySecretRef", &captcha.SecretKeySecretRef, &values.SecretKey},
-		{"jwtSecretSecretRef", &captcha.JWTSecretSecretRef, &values.JWTSecret},
+		{"secretKeySecretRef", captcha.SecretKeySecretRef, &values.SecretKey},
+		{"jwtSecretSecretRef", captcha.JWTSecretSecretRef, &values.JWTSecret},
 	} {
 		if k.ref == nil {
 			continue
@@ -66,11 +67,22 @@ func proxyCaptchaSecretNames(captcha *synapsev1alpha1.ProxyCaptchaSpec) []string
 	if captcha == nil {
 		return nil
 	}
-	names := []string{captcha.SecretKeySecretRef.Name, captcha.JWTSecretSecretRef.Name}
-	if captcha.SiteKeySecretRef != nil {
-		names = append(names, captcha.SiteKeySecretRef.Name)
+	var names []string
+	for _, ref := range []*synapsev1alpha1.SecretKeyReference{
+		captcha.SecretKeySecretRef, captcha.JWTSecretSecretRef, captcha.SiteKeySecretRef,
+	} {
+		if ref != nil {
+			names = append(names, ref.Name)
+		}
 	}
 	return names
+}
+
+// fetchesCaptchaKeys reports a gen0sec captcha without keys: Synapse fetches
+// them with platform.api_key.
+func fetchesCaptchaKeys(captcha *synapsev1alpha1.ProxyCaptchaSpec) bool {
+	return captcha.Provider == "gen0sec" && captcha.SiteKey == "" && captcha.SiteKeySecretRef == nil &&
+		captcha.SecretKeySecretRef == nil && captcha.JWTSecretSecretRef == nil
 }
 
 // captchaConfig checks spec.captcha against spec.config and returns the keys
@@ -80,7 +92,14 @@ func captchaConfig(captcha *synapsev1alpha1.ProxyCaptchaSpec, secrets ProxyCaptc
 	if captcha == nil {
 		return ProxyCaptchaSecrets{}, nil
 	}
-	errs := checkOwnedConfigKeysIn(captchaOwnedConfigKeys, raw, specPath.Child("config"))
+	owned := captchaOwnedConfigKeys
+	if captcha.BaseURL != "" {
+		owned = append(slices.Clip(owned), ownedConfigKey{"proxy.captcha.base_url", "use spec.captcha.baseURL instead, or unset it"})
+	}
+	errs := checkOwnedConfigKeysIn(owned, raw, specPath.Child("config"))
+	if fetchesCaptchaKeys(captcha) {
+		return ProxyCaptchaSecrets{}, errs
+	}
 
 	check := func(value string, at *field.Path) string {
 		value = strings.TrimSpace(value)
@@ -116,6 +135,12 @@ func setCaptchaConfig(cfg map[string]any, captcha *synapsev1alpha1.ProxyCaptchaS
 		return
 	}
 	setConfig(cfg, "proxy.captcha.provider", captcha.Provider)
+	if captcha.BaseURL != "" {
+		setConfig(cfg, "proxy.captcha.base_url", captcha.BaseURL)
+	}
+	if fetchesCaptchaKeys(captcha) {
+		return
+	}
 	setConfig(cfg, "proxy.captcha.site_key", keys.SiteKey)
 	setConfig(cfg, "proxy.captcha.secret_key", keys.SecretKey)
 	setConfig(cfg, "proxy.captcha.jwt_secret", keys.JWTSecret)

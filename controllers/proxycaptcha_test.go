@@ -26,8 +26,8 @@ func proxyCaptcha(mutate ...func(*synapsev1alpha1.ProxyCaptchaSpec)) func(*synap
 		s.Captcha = &synapsev1alpha1.ProxyCaptchaSpec{
 			Provider:           "turnstile",
 			SiteKeySecretRef:   &synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "site"},
-			SecretKeySecretRef: synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
-			JWTSecretSecretRef: synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
+			SecretKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
+			JWTSecretSecretRef: &synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
 		}
 		for _, m := range mutate {
 			m(s.Captcha)
@@ -317,5 +317,106 @@ func TestProxy_BrokenCaptchaSecretKeepsTheRunningProxy(t *testing.T) {
 
 			wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
 		})
+	}
+}
+
+// fetchedKeys turns a captcha into a gen0sec one whose keys Synapse fetches.
+func fetchedKeys(c *synapsev1alpha1.ProxyCaptchaSpec) {
+	*c = synapsev1alpha1.ProxyCaptchaSpec{Provider: "gen0sec"}
+}
+
+func platformAPIKey(s *synapsev1alpha1.SynapseProxySpec) {
+	s.Platform = &synapsev1alpha1.PlatformSpec{APIKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: "platform", Key: "api-key"}}
+}
+
+func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
+	gen0sec := func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.Provider = "gen0sec" }
+	withBaseURL := func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.BaseURL = "https://capd.example.com" }
+
+	t.Run("without keys only the provider is rendered, next to the API key", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey),
+			APIKey: "test-api-key"})
+		wantAt(t, tree, "proxy.captcha.provider", "gen0sec")
+		wantAt(t, tree, "platform.api_key", "test-api-key")
+		wantAt(t, tree, "proxy.captcha.token_ttl", float64(7200))
+		for _, key := range []string{"site_key", "secret_key", "jwt_secret", "base_url"} {
+			wantAbsent(t, tree, "proxy.captcha."+key)
+		}
+	})
+
+	t.Run("static keys and a base URL are rendered", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(gen0sec, withBaseURL)),
+			CaptchaSecrets: captchaKeys()})
+		wantAt(t, tree, "proxy.captcha.provider", "gen0sec")
+		wantAt(t, tree, "proxy.captcha.base_url", "https://capd.example.com")
+		wantAt(t, tree, "proxy.captcha.site_key", captchaSite)
+		wantAt(t, tree, "proxy.captcha.secret_key", captchaSecret)
+		wantAt(t, tree, "proxy.captcha.jwt_secret", captchaJWT)
+	})
+
+	t.Run("a base URL with fetched keys", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys, withBaseURL), platformAPIKey),
+			APIKey: "test-api-key"})
+		wantAt(t, tree, "proxy.captcha.base_url", "https://capd.example.com")
+	})
+
+	t.Run("a partial set of keys is refused", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(gen0sec,
+			func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef = nil })), CaptchaSecrets: ProxyCaptchaSecrets{
+			SiteKey: captchaSite, JWTSecret: captchaJWT}})
+		if len(errs) != 1 || errs[0].Field != "spec.captcha.secretKeySecretRef" {
+			t.Errorf("errs = %v", errs)
+		}
+	})
+
+	baseURLConfig := rawConfig(`{"proxy": {"captcha": {"base_url": "https://other.example.com"}}}`)
+
+	t.Run("spec.config may not set the base URL that spec.captcha sets", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys, withBaseURL),
+			platformAPIKey, baseURLConfig), APIKey: "test-api-key"})
+		err := errs.ToAggregate()
+		if err == nil || !strings.Contains(err.Error(), "spec.config.proxy.captcha.base_url:") ||
+			!strings.Contains(err.Error(), "spec.captcha.baseURL") {
+			t.Errorf("err = %v", err)
+		}
+	})
+
+	t.Run("spec.config keeps the base URL without spec.captcha.baseURL", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey,
+			baseURLConfig), APIKey: "test-api-key"})
+		wantAt(t, tree, "proxy.captcha.base_url", "https://other.example.com")
+	})
+
+	t.Run("spec.config may not set keys, also without spec.captcha keys", func(t *testing.T) {
+		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey,
+			rawConfig(`{"proxy": {"captcha": {"site_key": "s"}}}`)), APIKey: "test-api-key"})
+		if len(errs) != 1 || errs[0].Field != "spec.config.proxy.captcha.site_key" {
+			t.Errorf("errs = %v", errs)
+		}
+	})
+}
+
+func TestProxyCaptchaSecretNames_Gen0secWithoutKeys(t *testing.T) {
+	if names := proxyCaptchaSecretNames(&synapsev1alpha1.ProxyCaptchaSpec{Provider: "gen0sec"}); len(names) != 0 {
+		t.Errorf("names = %v", names)
+	}
+}
+
+func TestProxy_Gen0secCaptchaWithoutKeys(t *testing.T) {
+	e := newProxyEnv(t)
+	e.secret("platform", map[string]string{"api-key": "test-api-key"})
+	p := e.running(proxyCaptcha(fetchedKeys), platformAPIKey)
+
+	wantCondition(t, p, ConditionConfigValid, metav1.ConditionTrue, ReasonRendered)
+	config := e.mountedConfig()
+	for _, line := range []string{"provider: gen0sec", "api_key: test-api-key"} {
+		if !strings.Contains(config, line) {
+			t.Errorf("the config lacks %q:\n%s", line, config)
+		}
+	}
+	for _, key := range []string{"site_key", "secret_key", "jwt_secret"} {
+		if strings.Contains(config, key) {
+			t.Errorf("the config holds %s:\n%s", key, config)
+		}
 	}
 }

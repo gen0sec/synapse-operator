@@ -1192,8 +1192,8 @@ func withCaptcha(mutate ...func(*v1alpha1.ProxyCaptchaSpec)) func(*v1alpha1.Syna
 		c := &v1alpha1.ProxyCaptchaSpec{
 			Provider:           "turnstile",
 			SiteKey:            "site-key",
-			SecretKeySecretRef: v1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
-			JWTSecretSecretRef: v1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
+			SecretKeySecretRef: &v1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
+			JWTSecretSecretRef: &v1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
 		}
 		for _, m := range mutate {
 			m(c)
@@ -1245,6 +1245,12 @@ func TestSynapseProxy_RejectsCaptcha(t *testing.T) {
 			"spec.captcha.secretKeySecretRef.key"},
 		"a jwt ref without a name": {func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef.Name = "" },
 			"spec.captcha.jwtSecretSecretRef.name"},
+		"no secret key ref": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef = nil },
+			"secretKeySecretRef is required"},
+		"no jwt ref": {func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef = nil },
+			"jwtSecretSecretRef is required"},
+		"a base URL for another provider": {func(c *v1alpha1.ProxyCaptchaSpec) { c.BaseURL = "https://capd.example.com" },
+			"baseURL is only for provider gen0sec"},
 		"a site key ref without a key": {func(c *v1alpha1.ProxyCaptchaSpec) {
 			siteKeyFromSecret(c)
 			c.SiteKeySecretRef.Key = ""
@@ -1254,6 +1260,124 @@ func TestSynapseProxy_RejectsCaptcha(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := validProxy()
 			withCaptcha(c.mutate)(p)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want Invalid with %q", err, c.want)
+			}
+		})
+	}
+}
+
+// gen0sec is a gen0sec captcha whose keys Synapse fetches with the platform
+// API key.
+func gen0sec(mutate ...func(*v1alpha1.ProxyCaptchaSpec)) func(*v1alpha1.SynapseProxy) {
+	return func(p *v1alpha1.SynapseProxy) {
+		c := &v1alpha1.ProxyCaptchaSpec{Provider: "gen0sec"}
+		for _, m := range mutate {
+			m(c)
+		}
+		p.Spec.Captcha = c
+		p.Spec.Platform = &v1alpha1.PlatformSpec{APIKeySecretRef: &v1alpha1.SecretKeyReference{Name: "platform", Key: "api-key"}}
+	}
+}
+
+func staticKeys(c *v1alpha1.ProxyCaptchaSpec) {
+	c.SiteKey = "site-key"
+	c.SecretKeySecretRef = &v1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"}
+	c.JWTSecretSecretRef = &v1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"}
+}
+
+func baseURL(url string) func(*v1alpha1.ProxyCaptchaSpec) {
+	return func(c *v1alpha1.ProxyCaptchaSpec) { c.BaseURL = url }
+}
+
+func noPlatform(mutate func(*v1alpha1.SynapseProxy)) func(*v1alpha1.SynapseProxy) {
+	return func(p *v1alpha1.SynapseProxy) {
+		mutate(p)
+		p.Spec.Platform = nil
+	}
+}
+
+func TestSynapseProxy_AcceptsGen0secCaptcha(t *testing.T) {
+	cases := map[string]func(*v1alpha1.SynapseProxy){
+		"no keys":                           gen0sec(),
+		"all three keys":                    gen0sec(staticKeys),
+		"all three keys without platform":   noPlatform(gen0sec(staticKeys)),
+		"a site key in a Secret":            gen0sec(staticKeys, siteKeyFromSecret),
+		"a base URL with fetched keys":      gen0sec(baseURL("https://challenge.gen0sec.com")),
+		"a base URL with a port and path":   gen0sec(staticKeys, baseURL("https://capd.example.com:8443/captcha/")),
+		"a base URL on localhost":           gen0sec(staticKeys, baseURL("http://localhost:3000")),
+		"a base URL on 127.0.0.1":           gen0sec(staticKeys, baseURL("http://127.0.0.1:3000/")),
+		"a base URL on the IPv6 loopback":   gen0sec(staticKeys, baseURL("http://[::1]:3000")),
+		"an https base URL on an IPv6 host": gen0sec(staticKeys, baseURL("https://[2001:db8::1]")),
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			mutate(p)
+			mustCreate(t, p)
+		})
+	}
+}
+
+func TestSynapseProxy_RejectsGen0secCaptcha(t *testing.T) {
+	const allOrNone = "provider gen0sec takes all three keys or none"
+	const needsAPIKey = "needs spec.platform.apiKeySecretRef"
+	const badURL = "baseURL must be an https URL"
+	type rejected struct {
+		mutate func(*v1alpha1.SynapseProxy)
+		want   string
+	}
+	keys := func(mutate func(*v1alpha1.ProxyCaptchaSpec)) rejected {
+		return rejected{gen0sec(staticKeys, mutate), allOrNone}
+	}
+	only := func(mutate func(*v1alpha1.ProxyCaptchaSpec)) rejected {
+		return rejected{gen0sec(mutate), allOrNone}
+	}
+	cases := map[string]rejected{
+		"no site key":   keys(func(c *v1alpha1.ProxyCaptchaSpec) { c.SiteKey = "" }),
+		"no secret key": keys(func(c *v1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef = nil }),
+		"no jwt secret": keys(func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef = nil }),
+		"both site keys": keys(func(c *v1alpha1.ProxyCaptchaSpec) {
+			c.SiteKeySecretRef = &v1alpha1.SecretKeyReference{Name: "captcha", Key: "site"}
+		}),
+		"only a site key":     only(func(c *v1alpha1.ProxyCaptchaSpec) { c.SiteKey = "site-key" }),
+		"only a site key ref": only(siteKeyFromSecret),
+		"only a secret key": only(func(c *v1alpha1.ProxyCaptchaSpec) {
+			c.SecretKeySecretRef = &v1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"}
+		}),
+		"only a jwt secret": only(func(c *v1alpha1.ProxyCaptchaSpec) {
+			c.JWTSecretSecretRef = &v1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"}
+		}),
+		"no keys and no platform": {noPlatform(gen0sec()), needsAPIKey},
+		"no keys and no API key": {func(p *v1alpha1.SynapseProxy) {
+			gen0sec()(p)
+			p.Spec.Platform = &v1alpha1.PlatformSpec{}
+		}, needsAPIKey},
+	}
+	for name, url := range map[string]string{
+		"plain http":                 "http://capd.example.com",
+		"http on a localhost suffix": "http://localhost.example.com",
+		"http on a 127 suffix":       "http://127.0.0.1.example.com",
+		"another scheme":             "ftp://capd.example.com",
+		"no scheme":                  "capd.example.com",
+		"no host":                    "https://",
+		"userinfo":                   "https://user:pass@capd.example.com",
+		"userinfo on localhost":      "http://localhost@capd.example.com",
+		"a query":                    "https://capd.example.com?a=1",
+		"a fragment":                 "https://capd.example.com/#a",
+		"a space":                    "https://capd.example.com/a b",
+	} {
+		cases["a base URL with "+name] = rejected{gen0sec(baseURL(url)), badURL}
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			c.mutate(p)
 			err := k8s.Create(context.Background(), p)
 			if err == nil {
 				_ = k8s.Delete(context.Background(), p)
