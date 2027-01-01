@@ -180,6 +180,76 @@ func TestAgentPaused_ACheckWithoutAVerdictIsRunAgain(t *testing.T) {
 	e.reconcile(a)
 }
 
+// Under IfPossible a stored NotRun stands for what was applied. Pausing asks
+// for the verdict, so the check runs again.
+func TestAgentPaused_AnAgentAppliedUncheckedIsCheckedAgain(t *testing.T) {
+	e := newAgentEnv(t)
+	e.withChecker(real)
+	jobs := e.agents.Checker
+	e.agents.Checker = noJobsChecker{Missing: "list, watch, create", Install: agentRoleInstall}
+	a := e.running()
+	ds := e.daemonSet()
+	if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckNotRun {
+		t.Fatalf("status.configCheck is %+v, want NotRun", st)
+	}
+
+	e.agents.Checker = jobs
+	e.edit(a, paused)
+	e.checked(a, 0, "")
+	wantPaused(t, a)
+	if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckPassed {
+		t.Errorf("status.configCheck is %+v, want Passed", st)
+	}
+	if e.daemonSet().ResourceVersion != ds.ResourceVersion {
+		t.Error("the DaemonSet was written while paused")
+	}
+}
+
+func TestAgentPaused_AFixedConfigIsCheckedAgain(t *testing.T) {
+	e := newAgentEnv(t)
+	e.withChecker(real)
+	a := e.agent(paused)
+	e.checked(a, 1, "error: logging: unknown field\n")
+	wantAgentCondition(t, a, ConditionReady, metav1.ConditionFalse, ReasonConfigInvalid)
+	refused := e.onlyCheckJob()
+
+	e.edit(a, func(s *synapsev1alpha1.SynapseAgentSpec) { s.Image = "example.test/synapse:2.0.0" })
+	e.dropPods()
+	e.reconcile(a)
+	wantAgentCondition(t, a, ConditionReady, metav1.ConditionFalse, ReasonCheckPending)
+	job := e.onlyCheckJob()
+	if job.UID == refused.UID {
+		t.Fatal("the fixed configuration is not checked")
+	}
+	e.reconcile(a) // the candidate, which the pod needs
+	e.ran(job, 0, "")
+	e.reconcile(a)
+	wantPaused(t, a)
+	e.wantNothingApplied()
+}
+
+func TestAgentPaused_PolicyOffDropsTheVerdict(t *testing.T) {
+	e := newAgentEnv(t)
+	e.withChecker(real)
+	a := e.agent(paused)
+	e.checked(a, 0, "")
+
+	e.edit(a, e.checkPolicy(synapsev1alpha1.ConfigCheckOff))
+	e.reconcile(a)
+	wantPaused(t, a)
+	if a.Status.ConfigCheck != nil {
+		t.Errorf("status.configCheck is %+v under policy Off", a.Status.ConfigCheck)
+	}
+
+	e.edit(a, e.checkPolicy(synapsev1alpha1.ConfigCheckIfPossible))
+	e.reconcile(a)
+	wantPaused(t, a)
+	if st := a.Status.ConfigCheck; st == nil || st.Result != synapsev1alpha1.ConfigCheckPassed {
+		t.Errorf("status.configCheck is %+v, want the verdict of the check's Job", st)
+	}
+	e.wantNothingApplied()
+}
+
 func TestAgentPaused_UnpausingAppliesWhatPassed(t *testing.T) {
 	e := newAgentEnv(t)
 	e.withChecker(real)
