@@ -866,12 +866,18 @@ func TestAgent_CandidateOfAnotherOwnerIsNotUsed(t *testing.T) {
 	t.Run("left by an older Job of this agent", func(t *testing.T) {
 		e, a, job := setup(t)
 		old := []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: "old-uid", Controller: kptr.To(true)}}
-		if err := e.k8s.Create(e.ctx, foreign(job.Name, e.ns, old, a.Name)); err != nil {
+		stale := foreign(job.Name, e.ns, old, a.Name)
+		if err := e.k8s.Create(e.ctx, stale); err != nil {
 			t.Fatal(err)
 		}
 		e.reconcile(a)
-		e.reconcile(a)
 		var got corev1.Secret
+		if !e.get(job.Name, &got) || got.UID != stale.UID {
+			t.Fatal("the stale candidate was not left to the garbage collector")
+		}
+		collectGarbage(t, e.k8s, e.ns)
+		e.reconcile(a)
+		got = corev1.Secret{}
 		if !e.get(job.Name, &got) {
 			t.Fatal("no candidate after the old one went")
 		}

@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	kptr "k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -446,6 +447,50 @@ func TestAgentRole_IsEnoughToRunAnAgent(t *testing.T) {
 		if g.verb == readGrant && !operator.didRead(g) {
 			t.Errorf("the operator may %s and never did", g)
 		}
+	}
+}
+
+// A check made again under the same name can find the candidate of the Job it
+// replaced. The role grants no delete on Secrets: garbage collection removes
+// that one, and the operator waits for it.
+func TestAgentRole_AStaleCandidateIsLeftToGarbageCollection(t *testing.T) {
+	role, _ := loadRole(t, agentRoleManifest)
+	own, binding := ownCopy(t, role)
+	cfg, operator := operatorHolding(t, rbacAdmin(t), own, binding)
+	as, err := client.New(cfg, client.Options{Scheme: proxyTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newAgentEnv(t)
+	e.agents.Client = as
+	e.agents.Checker = &jobChecker{Client: as, Reader: as}
+	a := e.agent()
+	e.reconcile(a)
+	job := e.onlyCheckJob()
+	stale := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: job.Name, Namespace: e.ns,
+			Labels:          map[string]string{proxyPartLabel: proxyPartCheck, checkForLabel: a.Name},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: "gone", Controller: kptr.To(true)}},
+		},
+		Data: map[string][]byte{agentConfigKey: []byte("stale")},
+	}
+	e.create(stale)
+
+	_, err = e.agents.Reconcile(e.ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(a)})
+	if got := operator.refusals(); err != nil || len(got) > 0 {
+		t.Fatalf("with a stale candidate the operator fails with %v, refused:\n  %s", err, strings.Join(got, "\n  "))
+	}
+	var got corev1.Secret
+	if !e.get(job.Name, &got) || got.UID != stale.UID || got.ResourceVersion != stale.ResourceVersion {
+		t.Fatalf("the stale candidate was touched: %+v", got.ObjectMeta)
+	}
+
+	collectGarbage(t, e.k8s, e.ns)
+	e.reconcile(a)
+	var candidate corev1.Secret
+	if !e.get(job.Name, &candidate) || !metav1.IsControlledBy(&candidate, &job) {
+		t.Errorf("no candidate of the check's own after the stale one went: %+v", candidate.ObjectMeta)
 	}
 }
 

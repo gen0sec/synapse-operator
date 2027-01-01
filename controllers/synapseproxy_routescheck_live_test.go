@@ -261,6 +261,7 @@ func TestRoutesCheck_ARevertedRefusedChangeRechecksTheRoutesInUse(t *testing.T) 
 	e.removeRoute("bad-example-com")
 	e.renderRoutes(p)
 	e.renderRoutes(p)
+	collectGarbage(t, e.k8s, e.ns)
 	e.renderRoutes(p)
 	e.reloaded(p)
 	if rc := p.Status.RoutesCheck; rc == nil || !strings.Contains(rc.Message, "bad host") {
