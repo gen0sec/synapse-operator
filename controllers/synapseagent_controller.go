@@ -25,6 +25,9 @@ import (
 // selects no node.
 const ReasonNoMatchingNodes = "NoMatchingNodes"
 
+// ReasonPaused is the Ready reason of an agent that spec.paused holds.
+const ReasonPaused = "Paused"
+
 // The ClusterIDMatches condition and its reasons.
 const (
 	ConditionClusterIDMatches = "ClusterIDMatches"
@@ -261,6 +264,10 @@ func (r *SynapseAgentReconciler) reconcile(ctx context.Context, agent *synapsev1
 	} else if held {
 		return o, nil
 	}
+	if agent.Spec.Paused {
+		o.notReady(ReasonPaused, "spec.paused is true: no config Secret, ServiceAccount or DaemonSet is written")
+		return o, nil
+	}
 	var appliedGeneration int64
 	for _, obj := range objects {
 		applied, err := applyObject(ctx, r.Client, agentFieldOwner, obj)
@@ -304,6 +311,12 @@ func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapse
 		return false, nil
 	}
 	policy := checkPolicy(agent.Spec.ConfigCheck)
+	// A paused agent applies nothing, so IfPossible has nothing to apply
+	// unchecked: it holds like Required, and records no verdict.
+	pauseHolds := agent.Spec.Paused && policy == synapsev1alpha1.ConfigCheckIfPossible
+	if pauseHolds {
+		policy = synapsev1alpha1.ConfigCheckRequired
+	}
 	in := agentCheckInput(agent, restartHash, apiKey, policy, data)
 	in.Redact = redact
 	d, err := decideCheck(ctx, r.Checker, in, agent.Status.ConfigCheck,
@@ -312,6 +325,9 @@ func (r *SynapseAgentReconciler) checkConfig(ctx context.Context, agent *synapse
 		return false, err
 	}
 	o.recordCheck, o.configCheck = d.Record, d.Status
+	if pauseHolds && d.Reason == ReasonCheckConfigNotRun {
+		d.Message = strings.Replace(d.Message, "policy Required holds it", "spec.paused holds it", 1)
+	}
 	if d.Invalid {
 		o.invalid(ReasonCheckConfigFailed, d.Message)
 	} else if d.Reason != "" {
