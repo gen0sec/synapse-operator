@@ -157,7 +157,8 @@ func buildProxyService(p *synapsev1alpha1.SynapseProxy) *corev1.Service {
 // config Secret of the given name.
 //
 // The pod runs as the chart ran it: root and privileged, because packet
-// capture, the kernel firewall and the IDS are on by default.
+// capture, the kernel firewall and, without post-TLS offload, the IDS are on
+// by default.
 func buildProxyDeployment(p *synapsev1alpha1.SynapseProxy, configSecret string) *appsv1.Deployment {
 	spec := &p.Spec
 

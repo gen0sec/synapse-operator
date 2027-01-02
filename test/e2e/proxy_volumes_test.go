@@ -34,6 +34,10 @@ const (
 // whether the packet IDS then runs on XDP or on AF_PACKET.
 var idsStarted = regexp.MustCompile(`thalamus_ids worker uses|thalamus IDS capture auto-resolved to AF_PACKET`)
 
+// offloadStarted is what Synapse logs when the proxy hands its decrypted
+// traffic to the agent.
+var offloadStarted = regexp.MustCompile(`Thalamus post-TLS IDS: offload`)
+
 // Under post_tls offload the proxy starts no packet IDS of its own, and a
 // spec.config that turns the IDS on still gets one.
 func TestProxyOffloadStartsNoIDS(t *testing.T) {
@@ -43,6 +47,12 @@ func TestProxyOffloadStartsNoIDS(t *testing.T) {
 		rawConfig(`{"ids":{` + offload + `}}`)(s)
 	})
 	eventually(t, afterASync, "the proxy becomes ready", c.ready)
+	eventually(t, soon, "the proxy offloads the inspection", func() string {
+		if !c.proxyLogged(t, offloadStarted) {
+			return "the log has no start of the offload"
+		}
+		return ""
+	})
 	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Second) {
 		if c.proxyLogged(t, idsStarted) {
 			t.Fatal("the proxy starts a packet IDS beside the offload")

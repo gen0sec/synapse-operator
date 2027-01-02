@@ -287,6 +287,7 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
 - **Not together with `--ingress-mode` or `--config-sync`** in one operator process.
 - **With `--namespace`, only that namespace is seen.** A proxy elsewhere is not run, and an Ingress elsewhere is not served, whatever its class; nothing reports either.
 - **Offloaded post-TLS inspection turns the proxy's own IDS off.** With `ids.post_tls.mode: offload` in `spec.config`, the node's `SynapseAgent` inspects the decrypted traffic. The operator then renders `ids.enabled: false` and no default `rule_paths`, so the proxy does not run a packet IDS beside the agent's.
+  - The proxy then no longer matches rules on packets and TLS handshakes, and no longer bans the source of a matched `drop` rule (`ids.enforce_block`). `ids.beacon` stops too. The agent takes over only if its own IDS is on and it sees the proxy's traffic. It blocks on decrypted traffic only with `ids.post_tls.enforce: true` in the agent's configuration.
   - To keep the proxy's IDS, set `ids.enabled: true` in `spec.config`. You MUST do so if you mount rules of your own into the proxy: the agent does not load them, and a `rule_paths` alone does not turn the IDS on. An interface that lists `ids` or `ids_egress` under `network.interfaces` keeps it on too.
   - `off` and `inline` keep the IDS on. `off` only stops the inspection of decrypted traffic.
   - Operator 0.4.3 and older leave the IDS on under `offload`. The upgrade rolls the pods of such a proxy once, unless one of the settings above keeps it on.
