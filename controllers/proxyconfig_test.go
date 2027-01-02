@@ -622,6 +622,40 @@ func TestRenderProxyConfig_RawConfigMergesOverDefaults(t *testing.T) {
 	}
 }
 
+// With post-TLS inspection offloaded to the node's agent, or off, the proxy
+// must not start an IDS engine of its own: ids.enabled is false and the
+// default rule path is gone. Inline keeps both, and spec.config still wins.
+func TestRenderProxyConfig_IDSEngineOffWhenPostTLSIsNotInline(t *testing.T) {
+	for _, mode := range []string{"offload", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(rawConfig(
+				`{"ids": {"post_tls": {"mode": "` + mode + `", "socket": "/run/synapse/ids-l7.sock"}}}`))})
+			wantAt(t, tree, "ids.enabled", false)
+			wantAbsent(t, tree, "ids.rule_paths")
+			wantAt(t, tree, "ids.post_tls.mode", mode)
+			wantAt(t, tree, "ids.enforce_block", true) // untouched
+		})
+	}
+
+	t.Run("inline", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(rawConfig(
+			`{"ids": {"post_tls": {"mode": "inline"}}}`))})
+		wantAt(t, tree, "ids.enabled", true)
+		if got, _ := at(tree, "ids.rule_paths"); !slices.Equal(stringsOf(got), []string{"/etc/synapse/rules/*.rules"}) {
+			t.Errorf("ids.rule_paths = %v", got)
+		}
+	})
+
+	t.Run("spec.config wins", func(t *testing.T) {
+		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(rawConfig(
+			`{"ids": {"enabled": true, "rule_paths": ["/custom/*.rules"], "post_tls": {"mode": "offload"}}}`))})
+		wantAt(t, tree, "ids.enabled", true)
+		if got, _ := at(tree, "ids.rule_paths"); !slices.Equal(stringsOf(got), []string{"/custom/*.rules"}) {
+			t.Errorf("ids.rule_paths = %v", got)
+		}
+	})
+}
+
 // The literal list is the contract. A key added to or dropped from the
 // renderer's own table without a matching change here fails the test.
 func TestRenderProxyConfig_RefusesKeysItOwns(t *testing.T) {

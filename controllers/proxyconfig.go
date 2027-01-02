@@ -223,6 +223,7 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		return ProxyConfigOutput{}, field.ErrorList{field.InternalError(specPath, err)}
 	}
 	errs = append(errs, mergeConfig(cfg, raw, specPath.Child("config"))...)
+	dropIDSEngineDefaults(cfg, raw)
 
 	internalPort, portErr := internalServicesPort(cfg, specPath.Child("config"))
 	if portErr != nil {
@@ -490,6 +491,36 @@ func checkOwnedConfigKeysIn(keys []ownedConfigKey, raw map[string]any, base *fie
 		}
 	}
 	return errs
+}
+
+// dropIDSEngineDefaults takes back the defaults that start Synapse's IDS
+// engine when the proxy does not inspect decrypted traffic itself.
+//
+// The defaults turn the engine on (ids.enabled and a rule path) for the
+// post-TLS inspection a proxy runs inline. With ids.post_tls.mode offload or
+// off the proxy runs no post-TLS engine, yet ids.enabled still starts the
+// packet IDS: without XDP, which a proxy pod does not load, Synapse falls
+// back to an AF_PACKET capture of every packet on the pod's interface. That
+// engine repeats what the node's agent already inspects and holds flow state
+// that grows with the traffic. So, in those two modes, ids.enabled renders
+// false and the default rule path is dropped, unless spec.config sets them.
+func dropIDSEngineDefaults(cfg, raw map[string]any) {
+	ids, _ := cfg["ids"].(map[string]any)
+	if ids == nil {
+		return
+	}
+	postTLS, _ := ids["post_tls"].(map[string]any)
+	mode, _ := postTLS["mode"].(string)
+	if mode != "offload" && mode != "off" {
+		return
+	}
+	set, _ := raw["ids"].(map[string]any)
+	if _, ok := set["enabled"]; !ok {
+		ids["enabled"] = false
+	}
+	if _, ok := set["rule_paths"]; !ok {
+		delete(ids, "rule_paths")
+	}
 }
 
 // mergeConfig overlays src, which is spec.config, on dst. Objects merge key
