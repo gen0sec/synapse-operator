@@ -1245,6 +1245,10 @@ func TestSynapseProxy_RejectsCaptcha(t *testing.T) {
 			"spec.captcha.secretKeySecretRef.key"},
 		"a jwt ref without a name": {func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef.Name = "" },
 			"spec.captcha.jwtSecretSecretRef.name"},
+		"no secret key ref": {func(c *v1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef = v1alpha1.SecretKeyReference{} },
+			"secretKeySecretRef is required"},
+		"no jwt ref": {func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef = v1alpha1.SecretKeyReference{} },
+			"jwtSecretSecretRef is required"},
 		"a site key ref without a key": {func(c *v1alpha1.ProxyCaptchaSpec) {
 			siteKeyFromSecret(c)
 			c.SiteKeySecretRef.Key = ""
@@ -1263,5 +1267,92 @@ func TestSynapseProxy_RejectsCaptcha(t *testing.T) {
 				t.Errorf("err = %v, want Invalid with %q", err, c.want)
 			}
 		})
+	}
+}
+
+// gen0sec is a gen0sec captcha. Synapse fetches its keys with the platform
+// API key.
+func gen0sec(mutate ...func(*v1alpha1.ProxyCaptchaSpec)) func(*v1alpha1.SynapseProxy) {
+	return func(p *v1alpha1.SynapseProxy) {
+		c := &v1alpha1.ProxyCaptchaSpec{Provider: "gen0sec"}
+		for _, m := range mutate {
+			m(c)
+		}
+		p.Spec.Captcha = c
+		p.Spec.Platform = &v1alpha1.PlatformSpec{APIKeySecretRef: &v1alpha1.SecretKeyReference{Name: "platform", Key: "api-key"}}
+	}
+}
+
+// An update sends the object as the Go types serialize it, which MUST NOT hold
+// an empty key reference.
+func TestSynapseProxy_AcceptsGen0secCaptcha(t *testing.T) {
+	p := validProxy()
+	gen0sec()(p)
+	mustCreate(t, p)
+	p.Labels = map[string]string{"updated": "true"}
+	if err := k8s.Update(context.Background(), p); err != nil {
+		t.Errorf("update: %v", err)
+	}
+}
+
+func TestSynapseProxy_RejectsGen0secCaptcha(t *testing.T) {
+	const needsAPIKey = "needs spec.platform.apiKeySecretRef"
+	ref := v1alpha1.SecretKeyReference{Name: "captcha", Key: "key"}
+	forbidden := func(field string) string { return field + " MUST NOT be set for provider gen0sec" }
+	cases := map[string]struct {
+		mutate func(*v1alpha1.SynapseProxy)
+		want   string
+	}{
+		"a site key": {gen0sec(func(c *v1alpha1.ProxyCaptchaSpec) { c.SiteKey = "site-key" }),
+			forbidden("siteKey")},
+		"a site key ref": {gen0sec(siteKeyFromSecret), forbidden("siteKeySecretRef")},
+		"a secret key ref": {gen0sec(func(c *v1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef = ref }),
+			forbidden("secretKeySecretRef")},
+		"a jwt secret ref": {gen0sec(func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef = ref }),
+			forbidden("jwtSecretSecretRef")},
+		"no platform": {func(p *v1alpha1.SynapseProxy) {
+			gen0sec()(p)
+			p.Spec.Platform = nil
+		}, needsAPIKey},
+		"no API key": {func(p *v1alpha1.SynapseProxy) {
+			gen0sec()(p)
+			p.Spec.Platform = &v1alpha1.PlatformSpec{}
+		}, needsAPIKey},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := validProxy()
+			c.mutate(p)
+			err := k8s.Create(context.Background(), p)
+			if err == nil {
+				_ = k8s.Delete(context.Background(), p)
+				t.Fatal("accepted")
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want Invalid with %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestSynapseProxy_HasNoCaptchaBaseURL(t *testing.T) {
+	p := validProxy()
+	gen0sec()(p)
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(obj, "https://captcha.example.com", "spec", "captcha", "baseURL"); err != nil {
+		t.Fatal(err)
+	}
+	u := &unstructured.Unstructured{Object: obj}
+	u.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("SynapseProxy"))
+	err = k8s.Create(context.Background(), u, client.FieldValidation("Strict"))
+	if err == nil {
+		_ = k8s.Delete(context.Background(), u)
+		t.Fatal("accepted")
+	}
+	if !strings.Contains(err.Error(), `unknown field "spec.captcha.baseURL"`) {
+		t.Errorf("err = %v", err)
 	}
 }

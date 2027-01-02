@@ -49,6 +49,7 @@ type SynapseProxyList struct {
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.hostNetwork) || !self.hostNetwork || !has(self.service) || !has(self.service.type) || self.service.type == 'ClusterIP'",message="hostNetwork needs a Service of type ClusterIP: the pods are reached on the node's own ports"
 // +kubebuilder:validation:XValidation:rule="!has(self.responsePages) || !has(self.responsePages.allowTenantConfigMaps) || !self.responsePages.allowTenantConfigMaps || (has(self.configCheck) && has(self.configCheck.routes) && self.configCheck.routes && (!has(self.configCheck.policy) || self.configCheck.policy != 'Off'))",message="allowTenantConfigMaps needs configCheck.routes: true and a policy other than Off"
+// +kubebuilder:validation:XValidation:rule="!has(self.captcha) || self.captcha.provider != 'gen0sec' || (has(self.platform) && has(self.platform.apiKeySecretRef))",message="captcha provider gen0sec needs spec.platform.apiKeySecretRef"
 type SynapseProxySpec struct {
 	// Image is the Synapse container image, tag or digest included. It has
 	// to be Synapse 0.8.9 or newer: older releases do not read the listeners
@@ -305,14 +306,22 @@ type ProxyTelemetrySpec struct {
 
 // ProxyCaptchaSpec configures the captcha challenge. Synapse needs the site
 // key, the secret key and the JWT secret: without one of them it runs without
-// captcha.
+// captcha. For gen0sec, Synapse fetches all three with the key in
+// spec.platform.apiKeySecretRef.
 //
-// +kubebuilder:validation:XValidation:rule="has(self.siteKey) != has(self.siteKeySecretRef)",message="exactly one of siteKey and siteKeySecretRef must be set"
+// +kubebuilder:validation:XValidation:rule="self.provider == 'gen0sec' || has(self.siteKey) != has(self.siteKeySecretRef)",message="exactly one of siteKey and siteKeySecretRef must be set"
+// +kubebuilder:validation:XValidation:rule="self.provider == 'gen0sec' || has(self.secretKeySecretRef)",message="secretKeySecretRef is required unless provider is gen0sec"
+// +kubebuilder:validation:XValidation:rule="self.provider == 'gen0sec' || has(self.jwtSecretSecretRef)",message="jwtSecretSecretRef is required unless provider is gen0sec"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.siteKey)",message="siteKey MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.siteKeySecretRef)",message="siteKeySecretRef MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.secretKeySecretRef)",message="secretKeySecretRef MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.jwtSecretSecretRef)",message="jwtSecretSecretRef MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
 type ProxyCaptchaSpec struct {
 	// Provider is the captcha service that issued the keys. It has no
 	// default: Synapse falls back to hcaptcha for a name it does not know.
+	// gen0sec needs Synapse 0.8.12 or newer.
 	//
-	// +kubebuilder:validation:Enum=hcaptcha;recaptcha;turnstile;prosopo
+	// +kubebuilder:validation:Enum=hcaptcha;recaptcha;turnstile;prosopo;gen0sec
 	Provider string `json:"provider"`
 
 	// SiteKey is the provider's public key, which every challenge page shows.
@@ -328,12 +337,17 @@ type ProxyCaptchaSpec struct {
 	SiteKeySecretRef *SecretKeyReference `json:"siteKeySecretRef,omitempty"`
 
 	// SecretKeySecretRef is the provider's secret key, which verifies an
-	// answer.
-	SecretKeySecretRef SecretKeyReference `json:"secretKeySecretRef"`
+	// answer. Required unless provider is gen0sec.
+	//
+	// +optional
+	SecretKeySecretRef SecretKeyReference `json:"secretKeySecretRef,omitzero"`
 
 	// JWTSecretSecretRef is the secret that signs the token of a visitor who
-	// solved the captcha. It MUST be at least 32 characters.
-	JWTSecretSecretRef SecretKeyReference `json:"jwtSecretSecretRef"`
+	// solved the captcha. It MUST be at least 32 characters. Required unless
+	// provider is gen0sec.
+	//
+	// +optional
+	JWTSecretSecretRef SecretKeyReference `json:"jwtSecretSecretRef,omitzero"`
 }
 
 // ProxyServiceSpec describes the Service in front of the proxy.

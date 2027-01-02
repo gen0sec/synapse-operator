@@ -38,7 +38,7 @@ var captchaOwnedConfigKeys = func() (keys []ownedConfigKey) {
 // resolveProxyCaptcha reads the captcha keys that come from a Secret. A reason
 // and message mean the spec cannot be rendered.
 func resolveProxyCaptcha(ctx context.Context, c client.Reader, namespace string, captcha *synapsev1alpha1.ProxyCaptchaSpec) (values ProxyCaptchaSecrets, reason, message string, err error) {
-	if captcha == nil {
+	if captcha == nil || fetchesCaptchaKeys(captcha) {
 		return values, "", "", nil
 	}
 	for _, k := range []struct {
@@ -63,7 +63,7 @@ func resolveProxyCaptcha(ctx context.Context, c client.Reader, namespace string,
 
 // proxyCaptchaSecretNames are the Secrets spec.captcha reads.
 func proxyCaptchaSecretNames(captcha *synapsev1alpha1.ProxyCaptchaSpec) []string {
-	if captcha == nil {
+	if captcha == nil || fetchesCaptchaKeys(captcha) {
 		return nil
 	}
 	names := []string{captcha.SecretKeySecretRef.Name, captcha.JWTSecretSecretRef.Name}
@@ -71,6 +71,12 @@ func proxyCaptchaSecretNames(captcha *synapsev1alpha1.ProxyCaptchaSpec) []string
 		names = append(names, captcha.SiteKeySecretRef.Name)
 	}
 	return names
+}
+
+// fetchesCaptchaKeys reports a gen0sec captcha: Synapse fetches its keys with
+// platform.api_key.
+func fetchesCaptchaKeys(captcha *synapsev1alpha1.ProxyCaptchaSpec) bool {
+	return captcha.Provider == "gen0sec"
 }
 
 // captchaConfig checks spec.captcha against spec.config and returns the keys
@@ -81,6 +87,20 @@ func captchaConfig(captcha *synapsev1alpha1.ProxyCaptchaSpec, secrets ProxyCaptc
 		return ProxyCaptchaSecrets{}, nil
 	}
 	errs := checkOwnedConfigKeysIn(captchaOwnedConfigKeys, raw, specPath.Child("config"))
+	if fetchesCaptchaKeys(captcha) {
+		// Synapse refuses to start if it cannot ask the platform for the keys.
+		platform := nestedMap(raw, "platform")
+		at := specPath.Child("config", "platform")
+		if platform["enabled"] == false {
+			errs = append(errs, field.Forbidden(at.Child("enabled"),
+				"MUST NOT be false: Synapse fetches the captcha keys from the platform"))
+		}
+		if platform["base_url"] == "" {
+			errs = append(errs, field.Forbidden(at.Child("base_url"),
+				"MUST NOT be empty: Synapse fetches the captcha keys from the platform"))
+		}
+		return ProxyCaptchaSecrets{}, errs
+	}
 
 	check := func(value string, at *field.Path) string {
 		value = strings.TrimSpace(value)
@@ -116,6 +136,9 @@ func setCaptchaConfig(cfg map[string]any, captcha *synapsev1alpha1.ProxyCaptchaS
 		return
 	}
 	setConfig(cfg, "proxy.captcha.provider", captcha.Provider)
+	if fetchesCaptchaKeys(captcha) {
+		return
+	}
 	setConfig(cfg, "proxy.captcha.site_key", keys.SiteKey)
 	setConfig(cfg, "proxy.captcha.secret_key", keys.SecretKey)
 	setConfig(cfg, "proxy.captcha.jwt_secret", keys.JWTSecret)
