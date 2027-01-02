@@ -49,7 +49,7 @@ type SynapseProxyList struct {
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.hostNetwork) || !self.hostNetwork || !has(self.service) || !has(self.service.type) || self.service.type == 'ClusterIP'",message="hostNetwork needs a Service of type ClusterIP: the pods are reached on the node's own ports"
 // +kubebuilder:validation:XValidation:rule="!has(self.responsePages) || !has(self.responsePages.allowTenantConfigMaps) || !self.responsePages.allowTenantConfigMaps || (has(self.configCheck) && has(self.configCheck.routes) && self.configCheck.routes && (!has(self.configCheck.policy) || self.configCheck.policy != 'Off'))",message="allowTenantConfigMaps needs configCheck.routes: true and a policy other than Off"
-// +kubebuilder:validation:XValidation:rule="!has(self.captcha) || self.captcha.provider != 'gen0sec' || has(self.captcha.siteKey) || has(self.captcha.siteKeySecretRef) || has(self.captcha.secretKeySecretRef) || has(self.captcha.jwtSecretSecretRef) || (has(self.platform) && has(self.platform.apiKeySecretRef))",message="captcha provider gen0sec without keys needs spec.platform.apiKeySecretRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.captcha) || self.captcha.provider != 'gen0sec' || (has(self.platform) && has(self.platform.apiKeySecretRef))",message="captcha provider gen0sec needs spec.platform.apiKeySecretRef"
 type SynapseProxySpec struct {
 	// Image is the Synapse container image, tag or digest included. It has
 	// to be Synapse 0.8.9 or newer: older releases do not read the listeners
@@ -275,7 +275,7 @@ type SynapseProxySpec struct {
 	// Captcha sets the provider and the keys of the captcha challenge. While
 	// it is set the operator owns proxy.captcha.enabled, provider, site_key,
 	// secret_key, jwt_secret, secret_key_file and jwt_secret_file, and
-	// spec.config may not set them. With captcha.baseURL it owns base_url too.
+	// spec.config may not set them.
 	//
 	// +optional
 	Captcha *ProxyCaptchaSpec `json:"captcha,omitempty"`
@@ -305,14 +305,17 @@ type ProxyTelemetrySpec struct {
 }
 
 // ProxyCaptchaSpec configures the captcha challenge. Synapse needs the site
-// key, the secret key and the JWT secret. For gen0sec, all three MAY be left
-// out: Synapse then fetches them with the key in spec.platform.apiKeySecretRef.
+// key, the secret key and the JWT secret: without one of them it runs without
+// captcha. For gen0sec, Synapse fetches all three with the key in
+// spec.platform.apiKeySecretRef.
 //
 // +kubebuilder:validation:XValidation:rule="self.provider == 'gen0sec' || has(self.siteKey) != has(self.siteKeySecretRef)",message="exactly one of siteKey and siteKeySecretRef must be set"
 // +kubebuilder:validation:XValidation:rule="self.provider == 'gen0sec' || has(self.secretKeySecretRef)",message="secretKeySecretRef is required unless provider is gen0sec"
 // +kubebuilder:validation:XValidation:rule="self.provider == 'gen0sec' || has(self.jwtSecretSecretRef)",message="jwtSecretSecretRef is required unless provider is gen0sec"
-// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || (!has(self.siteKey) && !has(self.siteKeySecretRef) && !has(self.secretKeySecretRef) && !has(self.jwtSecretSecretRef)) || (has(self.siteKey) != has(self.siteKeySecretRef) && has(self.secretKeySecretRef) && has(self.jwtSecretSecretRef))",message="provider gen0sec takes all three keys or none: one of siteKey and siteKeySecretRef, plus secretKeySecretRef and jwtSecretSecretRef"
-// +kubebuilder:validation:XValidation:rule="self.provider == 'gen0sec' || !has(self.baseURL)",message="baseURL is only for provider gen0sec"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.siteKey)",message="siteKey MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.siteKeySecretRef)",message="siteKeySecretRef MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.secretKeySecretRef)",message="secretKeySecretRef MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'gen0sec' || !has(self.jwtSecretSecretRef)",message="jwtSecretSecretRef MUST NOT be set for provider gen0sec: Synapse fetches it from the platform"
 type ProxyCaptchaSpec struct {
 	// Provider is the captcha service that issued the keys. It has no
 	// default: Synapse falls back to hcaptcha for a name it does not know.
@@ -337,27 +340,14 @@ type ProxyCaptchaSpec struct {
 	// answer. Required unless provider is gen0sec.
 	//
 	// +optional
-	SecretKeySecretRef *SecretKeyReference `json:"secretKeySecretRef,omitempty"`
+	SecretKeySecretRef SecretKeyReference `json:"secretKeySecretRef,omitzero"`
 
 	// JWTSecretSecretRef is the secret that signs the token of a visitor who
 	// solved the captcha. It MUST be at least 32 characters. Required unless
 	// provider is gen0sec.
 	//
 	// +optional
-	JWTSecretSecretRef *SecretKeyReference `json:"jwtSecretSecretRef,omitempty"`
-
-	// BaseURL is the gen0sec captcha service, for provider gen0sec only.
-	// Visitors load the widget from it, so they MUST be able to reach it. It
-	// is an https URL, or http on localhost or a loopback address, without
-	// userinfo, query or fragment. While it is set, spec.config may not set
-	// proxy.captcha.base_url. Unset, Synapse uses
-	// https://challenge.gen0sec.com with your keys, and the address the
-	// platform sends with the keys it fetches.
-	//
-	// +kubebuilder:validation:MaxLength=2048
-	// +kubebuilder:validation:XValidation:rule=`self.matches(r'^(https://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])|http://(localhost|127(\.[0-9]{1,3}){3}|\[::1\]))(:[0-9]{1,5})?(/[^?#\s]*)?$')`,message="baseURL must be an https URL, or http on localhost or a loopback address, without userinfo, query or fragment"
-	// +optional
-	BaseURL string `json:"baseURL,omitempty"`
+	JWTSecretSecretRef SecretKeyReference `json:"jwtSecretSecretRef,omitzero"`
 }
 
 // ProxyServiceSpec describes the Service in front of the proxy.

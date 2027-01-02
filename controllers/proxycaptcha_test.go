@@ -26,8 +26,8 @@ func proxyCaptcha(mutate ...func(*synapsev1alpha1.ProxyCaptchaSpec)) func(*synap
 		s.Captcha = &synapsev1alpha1.ProxyCaptchaSpec{
 			Provider:           "turnstile",
 			SiteKeySecretRef:   &synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "site"},
-			SecretKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
-			JWTSecretSecretRef: &synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
+			SecretKeySecretRef: synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "secret"},
+			JWTSecretSecretRef: synapsev1alpha1.SecretKeyReference{Name: "captcha", Key: "jwt"},
 		}
 		for _, m := range mutate {
 			m(s.Captcha)
@@ -330,10 +330,7 @@ func platformAPIKey(s *synapsev1alpha1.SynapseProxySpec) {
 }
 
 func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
-	gen0sec := func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.Provider = "gen0sec" }
-	withBaseURL := func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.BaseURL = "https://captcha.example.com" }
-
-	t.Run("without keys only the provider is rendered, next to the API key", func(t *testing.T) {
+	t.Run("only the provider is rendered, next to the API key", func(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey),
 			APIKey: "test-api-key"})
 		wantAt(t, tree, "proxy.captcha.provider", "gen0sec")
@@ -344,44 +341,9 @@ func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
 		}
 	})
 
-	t.Run("static keys and a base URL are rendered", func(t *testing.T) {
-		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(gen0sec, withBaseURL)),
-			CaptchaSecrets: captchaKeys()})
-		wantAt(t, tree, "proxy.captcha.provider", "gen0sec")
-		wantAt(t, tree, "proxy.captcha.base_url", "https://captcha.example.com")
-		wantAt(t, tree, "proxy.captcha.site_key", captchaSite)
-		wantAt(t, tree, "proxy.captcha.secret_key", captchaSecret)
-		wantAt(t, tree, "proxy.captcha.jwt_secret", captchaJWT)
-	})
-
-	t.Run("a base URL with fetched keys", func(t *testing.T) {
-		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys, withBaseURL), platformAPIKey),
-			APIKey: "test-api-key"})
-		wantAt(t, tree, "proxy.captcha.base_url", "https://captcha.example.com")
-	})
-
-	t.Run("a partial set of keys is refused", func(t *testing.T) {
-		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(gen0sec,
-			func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.SecretKeySecretRef = nil })), CaptchaSecrets: ProxyCaptchaSecrets{
-			SiteKey: captchaSite, JWTSecret: captchaJWT}})
-		if len(errs) != 1 || errs[0].Field != "spec.captcha.secretKeySecretRef" {
-			t.Errorf("errs = %v", errs)
-		}
-	})
-
 	baseURLConfig := rawConfig(`{"proxy": {"captcha": {"base_url": "https://other.example.com"}}}`)
 
-	t.Run("spec.config may not set the base URL that spec.captcha sets", func(t *testing.T) {
-		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys, withBaseURL),
-			platformAPIKey, baseURLConfig), APIKey: "test-api-key"})
-		err := errs.ToAggregate()
-		if err == nil || !strings.Contains(err.Error(), "spec.config.proxy.captcha.base_url:") ||
-			!strings.Contains(err.Error(), "spec.captcha.baseURL") {
-			t.Errorf("err = %v", err)
-		}
-	})
-
-	t.Run("spec.config keeps the base URL without spec.captcha.baseURL", func(t *testing.T) {
+	t.Run("spec.config keeps the base URL", func(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey,
 			baseURLConfig), APIKey: "test-api-key"})
 		wantAt(t, tree, "proxy.captcha.base_url", "https://other.example.com")
@@ -391,21 +353,16 @@ func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
 		"platform.enabled":  `{"platform": {"enabled": false}}`,
 		"platform.base_url": `{"platform": {"base_url": ""}}`,
 	} {
-		t.Run("fetched keys are refused with "+setting+" off", func(t *testing.T) {
+		t.Run("refused with "+setting+" off", func(t *testing.T) {
 			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey,
 				rawConfig(config)), APIKey: "test-api-key"})
 			if len(errs) != 1 || errs[0].Field != "spec.config."+setting {
 				t.Errorf("errs = %v", errs)
 			}
 		})
-
-		t.Run("static keys allow "+setting+" off", func(t *testing.T) {
-			renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(gen0sec), rawConfig(config)),
-				CaptchaSecrets: captchaKeys()})
-		})
 	}
 
-	t.Run("spec.config may not set keys, also without spec.captcha keys", func(t *testing.T) {
+	t.Run("spec.config may not set keys", func(t *testing.T) {
 		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey,
 			rawConfig(`{"proxy": {"captcha": {"site_key": "s"}}}`)), APIKey: "test-api-key"})
 		if len(errs) != 1 || errs[0].Field != "spec.config.proxy.captcha.site_key" {

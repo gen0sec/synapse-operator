@@ -992,23 +992,8 @@ spec:
                   Captcha sets the provider and the keys of the captcha challenge. While
                   it is set the operator owns proxy.captcha.enabled, provider, site_key,
                   secret_key, jwt_secret, secret_key_file and jwt_secret_file, and
-                  spec.config may not set them. With captcha.baseURL it owns base_url too.
+                  spec.config may not set them.
                 properties:
-                  baseURL:
-                    description: |-
-                      BaseURL is the gen0sec captcha service, for provider gen0sec only.
-                      Visitors load the widget from it, so they MUST be able to reach it. It
-                      is an https URL, or http on localhost or a loopback address, without
-                      userinfo, query or fragment. While it is set, spec.config may not set
-                      proxy.captcha.base_url. Unset, Synapse uses
-                      https://challenge.gen0sec.com with your keys, and the address the
-                      platform sends with the keys it fetches.
-                    maxLength: 2048
-                    type: string
-                    x-kubernetes-validations:
-                    - message: baseURL must be an https URL, or http on localhost
-                        or a loopback address, without userinfo, query or fragment
-                      rule: self.matches(r'^(https://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])|http://(localhost|127(\.[0-9]{1,3}){3}|\[::1\]))(:[0-9]{1,5})?(/[^?#\s]*)?$')
                   jwtSecretSecretRef:
                     description: |-
                       JWTSecretSecretRef is the secret that signs the token of a visitor who
@@ -1088,14 +1073,18 @@ spec:
                   rule: self.provider == 'gen0sec' || has(self.secretKeySecretRef)
                 - message: jwtSecretSecretRef is required unless provider is gen0sec
                   rule: self.provider == 'gen0sec' || has(self.jwtSecretSecretRef)
-                - message: 'provider gen0sec takes all three keys or none: one of
-                    siteKey and siteKeySecretRef, plus secretKeySecretRef and jwtSecretSecretRef'
-                  rule: self.provider != 'gen0sec' || (!has(self.siteKey) && !has(self.siteKeySecretRef)
-                    && !has(self.secretKeySecretRef) && !has(self.jwtSecretSecretRef))
-                    || (has(self.siteKey) != has(self.siteKeySecretRef) && has(self.secretKeySecretRef)
-                    && has(self.jwtSecretSecretRef))
-                - message: baseURL is only for provider gen0sec
-                  rule: self.provider == 'gen0sec' || !has(self.baseURL)
+                - message: 'siteKey MUST NOT be set for provider gen0sec: Synapse
+                    fetches it from the platform'
+                  rule: self.provider != 'gen0sec' || !has(self.siteKey)
+                - message: 'siteKeySecretRef MUST NOT be set for provider gen0sec:
+                    Synapse fetches it from the platform'
+                  rule: self.provider != 'gen0sec' || !has(self.siteKeySecretRef)
+                - message: 'secretKeySecretRef MUST NOT be set for provider gen0sec:
+                    Synapse fetches it from the platform'
+                  rule: self.provider != 'gen0sec' || !has(self.secretKeySecretRef)
+                - message: 'jwtSecretSecretRef MUST NOT be set for provider gen0sec:
+                    Synapse fetches it from the platform'
+                  rule: self.provider != 'gen0sec' || !has(self.jwtSecretSecretRef)
               clientIPHeader:
                 description: |-
                   ClientIPHeader names a request header that carries the client's address
@@ -4725,11 +4714,9 @@ spec:
                 || !self.responsePages.allowTenantConfigMaps || (has(self.configCheck)
                 && has(self.configCheck.routes) && self.configCheck.routes && (!has(self.configCheck.policy)
                 || self.configCheck.policy != ''Off''))'
-            - message: captcha provider gen0sec without keys needs spec.platform.apiKeySecretRef
+            - message: captcha provider gen0sec needs spec.platform.apiKeySecretRef
               rule: '!has(self.captcha) || self.captcha.provider != ''gen0sec'' ||
-                has(self.captcha.siteKey) || has(self.captcha.siteKeySecretRef) ||
-                has(self.captcha.secretKeySecretRef) || has(self.captcha.jwtSecretSecretRef)
-                || (has(self.platform) && has(self.platform.apiKeySecretRef))'
+                (has(self.platform) && has(self.platform.apiKeySecretRef))'
           status:
             description: SynapseProxyStatus is the observed state of a SynapseProxy.
             properties:

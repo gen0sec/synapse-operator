@@ -250,8 +250,8 @@ func TestProxyCaptchaKeysFromSecrets(t *testing.T) {
 	captcha := &synapsev1alpha1.ProxyCaptchaSpec{
 		Provider:           "hcaptcha",
 		SiteKey:            inline,
-		SecretKeySecretRef: &synapsev1alpha1.SecretKeyReference{Name: keys.Name, Key: "secret"},
-		JWTSecretSecretRef: &synapsev1alpha1.SecretKeyReference{Name: jwt.Name, Key: "jwt"},
+		SecretKeySecretRef: synapsev1alpha1.SecretKeyReference{Name: keys.Name, Key: "secret"},
+		JWTSecretSecretRef: synapsev1alpha1.SecretKeyReference{Name: jwt.Name, Key: "jwt"},
 	}
 	before := c.pods(t)
 	c.setSpec(t, func(s *synapsev1alpha1.SynapseProxySpec) { s.Captcha = captcha })

@@ -263,7 +263,7 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
   - A change to the Secret rolls the pods.
   - `headers` needs `endpoint`. A name MUST NOT appear twice, whatever its case. There are at most 16 headers.
   - While `spec.telemetry.otlp` is set, `spec.config` MUST NOT set `telemetry.otlp`. Other `telemetry` keys stay yours.
-- **`spec.captcha` sets the provider and the keys of the captcha challenge.** `provider` is `hcaptcha`, `recaptcha`, `turnstile`, `prosopo` or `gen0sec`, and has no default. Synapse needs the site key, the secret key and the JWT secret.
+- **`spec.captcha` sets the provider and the keys of the captcha challenge.** `provider` is `hcaptcha`, `recaptcha`, `turnstile`, `prosopo` or `gen0sec`, and has no default. Synapse needs the site key, the secret key and the JWT secret: without all three it runs without captcha.
 
   ```yaml
   spec:
@@ -275,16 +275,15 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
   ```
 
   - Set exactly one of `siteKey` and `siteKeySecretRef`. `secretKeySecretRef` and `jwtSecretSecretRef` are required. `gen0sec` is the exception, as the next bullet says.
-  - **`gen0sec` takes all three keys or none.** It needs Synapse 0.8.12 or newer. With no keys, Synapse fetches them with the platform API key, so `spec.platform.apiKeySecretRef` is required, and `spec.config` MUST NOT set `platform.enabled: false` or an empty `platform.base_url`. A partial set of keys is refused.
-  - `baseURL` is for `gen0sec` only and sets the captcha service. Unset, it is `https://challenge.gen0sec.com` with your own keys, and the address the platform sends with fetched keys. With static keys for your own server, `baseURL` MUST be set; otherwise the secret key and tokens go to `https://challenge.gen0sec.com`. Visitors load the widget from it, so they MUST be able to reach it. It MUST be an https URL, or http on localhost or a loopback address, without userinfo, query or fragment.
+  - **`gen0sec` takes its keys from the platform only.** It needs Synapse 0.8.12 or newer. Synapse fetches the keys with the platform API key, so `spec.platform.apiKeySecretRef` is required. `siteKey`, `siteKeySecretRef`, `secretKeySecretRef` and `jwtSecretSecretRef` MUST NOT be set. `spec.config` MUST NOT set `platform.enabled: false` or an empty `platform.base_url`.
   - The JWT secret signs the token of a visitor who solved the captcha. It MUST be at least 32 characters. A new one makes visitors solve the captcha again.
   - A Secret MUST be in the proxy's namespace. Surrounding whitespace is trimmed. A value MUST be one line.
   - The operator writes the values into the proxy's configuration Secret. Whoever may read that Secret can read them.
   - A missing Secret or key, or a value the operator refuses, is reported in the `ConfigValid` condition. Nothing that is running changes.
   - A change to a Secret rolls the pods.
-  - While `spec.captcha` is set, `spec.config` MUST NOT set `proxy.captcha.enabled`, `provider`, `site_key`, `secret_key`, `jwt_secret`, `secret_key_file` or `jwt_secret_file`. `token_ttl`, `cache_ttl`, `one_shot` and `verify_url` stay yours, and so does `base_url` unless `spec.captcha.baseURL` is set. Without `spec.captcha`, all of them are yours.
+  - While `spec.captcha` is set, `spec.config` MUST NOT set `proxy.captcha.enabled`, `provider`, `site_key`, `secret_key`, `jwt_secret`, `secret_key_file` or `jwt_secret_file`. `token_ttl`, `cache_ttl`, `one_shot` and `verify_url` stay yours. Without `spec.captcha`, all of them are yours.
 
-  A `gen0sec` captcha with its keys from the platform needs Synapse 0.8.12 or newer. Put the platform API key in a Secret, for example with `kubectl create secret generic gen0sec-platform --from-file=api-key=<file>`:
+  For `gen0sec`, put the platform API key in a Secret, for example with `kubectl create secret generic gen0sec-platform --from-file=api-key=<file>`:
 
   ```yaml
   spec:
@@ -293,19 +292,6 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
       apiKeySecretRef: {name: gen0sec-platform, key: api-key}
     captcha:
       provider: gen0sec
-  ```
-
-  With your own keys, for example for a self-hosted captcha server, set all three and `baseURL`. Without `baseURL`, the secret key and tokens go to `https://challenge.gen0sec.com`:
-
-  ```yaml
-  spec:
-    image: <Synapse 0.8.12 or newer>
-    captcha:
-      provider: gen0sec
-      baseURL: https://captcha.example.com
-      siteKeySecretRef: {name: captcha, key: site-key}
-      secretKeySecretRef: {name: captcha, key: secret-key}
-      jwtSecretSecretRef: {name: captcha, key: jwt-secret}
   ```
 - **Certificates come from the Ingresses' TLS Secrets,** for example from cert-manager. Synapse's built-in ACME client is not used. A certificate for a concrete host is stored as `<host>.crt` and `<host>.key`; one for a wildcard or no host as `<namespace>_<secret>.crt` and `.key`. A host named `cert`, `chain`, `fullchain` or `default` is stored the same way: Synapse names a file of the first three after its directory, and `default` is what a config written for an older operator may still name as its default certificate. The operator's own default certificate is `_default`, which no host can take. A custom `proxy.default_certificate` SHOULD name `_default` or a `<namespace>_<secret>` stem. A name longer than 249 characters is cut to 232 and followed by `_` and 16 hex digits of its hash, so that it fits a Secret key and a file name.
 - **The proxy has a default certificate of its own.** The operator generates a self-signed one (CN `synapse-default`, no SANs, valid for a year) and stores it as `_default.crt` and `_default.key` beside the others. It is generated again only when it is missing, unparseable or within 30 days of expiry. A `SynapseProxy` serves it by default (`proxy.default_certificate: _default`; `spec.config` can name another). With `--ingress-mode`, the config is yours: set `default_certificate: _default` in it, or Synapse serves whichever certificate it reads first, which can be any tenant's. A client that sends no SNI, or a name no certificate matches, gets this certificate and sees it as untrusted.
