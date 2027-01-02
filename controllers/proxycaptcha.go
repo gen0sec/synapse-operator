@@ -98,6 +98,17 @@ func captchaConfig(captcha *synapsev1alpha1.ProxyCaptchaSpec, secrets ProxyCaptc
 	}
 	errs := checkOwnedConfigKeysIn(owned, raw, specPath.Child("config"))
 	if fetchesCaptchaKeys(captcha) {
+		// Synapse refuses to start if it cannot ask the platform for the keys.
+		platform := nestedMap(raw, "platform")
+		at := specPath.Child("config", "platform")
+		if platform["enabled"] == false {
+			errs = append(errs, field.Forbidden(at.Child("enabled"),
+				"MUST NOT be false: Synapse fetches the captcha keys from the platform"))
+		}
+		if platform["base_url"] == "" {
+			errs = append(errs, field.Forbidden(at.Child("base_url"),
+				"MUST NOT be empty: Synapse fetches the captcha keys from the platform"))
+		}
 		return ProxyCaptchaSecrets{}, errs
 	}
 

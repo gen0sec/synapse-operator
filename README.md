@@ -275,8 +275,8 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
   ```
 
   - Set exactly one of `siteKey` and `siteKeySecretRef`. `secretKeySecretRef` and `jwtSecretSecretRef` are required. `gen0sec` is the exception, as the next bullet says.
-  - **`gen0sec` takes all three keys or none.** It needs Synapse 0.8.12 or newer. With no keys, Synapse fetches them with the platform API key, so `spec.platform.apiKeySecretRef` is required. A partial set of keys is refused.
-  - `baseURL` is for `gen0sec` only and sets the captcha service. Unset, it is `https://challenge.gen0sec.com` with your own keys, and the address the platform sends with fetched keys. Visitors load the widget from it, so they MUST be able to reach it. It MUST be an https URL, or http on localhost or a loopback address, without userinfo, query or fragment.
+  - **`gen0sec` takes all three keys or none.** It needs Synapse 0.8.12 or newer. With no keys, Synapse fetches them with the platform API key, so `spec.platform.apiKeySecretRef` is required, and `spec.config` MUST NOT set `platform.enabled: false` or an empty `platform.base_url`. A partial set of keys is refused.
+  - `baseURL` is for `gen0sec` only and sets the captcha service. Unset, it is `https://challenge.gen0sec.com` with your own keys, and the address the platform sends with fetched keys. With static keys for your own server, `baseURL` MUST be set; otherwise the secret key and tokens go to `https://challenge.gen0sec.com`. Visitors load the widget from it, so they MUST be able to reach it. It MUST be an https URL, or http on localhost or a loopback address, without userinfo, query or fragment.
   - The JWT secret signs the token of a visitor who solved the captcha. It MUST be at least 32 characters. A new one makes visitors solve the captcha again.
   - A Secret MUST be in the proxy's namespace. Surrounding whitespace is trimmed. A value MUST be one line.
   - The operator writes the values into the proxy's configuration Secret. Whoever may read that Secret can read them.
@@ -295,7 +295,7 @@ then add `--proxy-controller` to the operator's arguments in `config/manager.yam
       provider: gen0sec
   ```
 
-  With your own keys, for example for a self-run capd, set all three and `baseURL`:
+  With your own keys, for example for a self-hosted captcha server, set all three and `baseURL`. Without `baseURL`, the secret key and tokens go to `https://challenge.gen0sec.com`:
 
   ```yaml
   spec:

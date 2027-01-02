@@ -1249,7 +1249,7 @@ func TestSynapseProxy_RejectsCaptcha(t *testing.T) {
 			"secretKeySecretRef is required"},
 		"no jwt ref": {func(c *v1alpha1.ProxyCaptchaSpec) { c.JWTSecretSecretRef = nil },
 			"jwtSecretSecretRef is required"},
-		"a base URL for another provider": {func(c *v1alpha1.ProxyCaptchaSpec) { c.BaseURL = "https://capd.example.com" },
+		"a base URL for another provider": {func(c *v1alpha1.ProxyCaptchaSpec) { c.BaseURL = "https://captcha.example.com" },
 			"baseURL is only for provider gen0sec"},
 		"a site key ref without a key": {func(c *v1alpha1.ProxyCaptchaSpec) {
 			siteKeyFromSecret(c)
@@ -1309,7 +1309,7 @@ func TestSynapseProxy_AcceptsGen0secCaptcha(t *testing.T) {
 		"all three keys without platform":   noPlatform(gen0sec(staticKeys)),
 		"a site key in a Secret":            gen0sec(staticKeys, siteKeyFromSecret),
 		"a base URL with fetched keys":      gen0sec(baseURL("https://challenge.gen0sec.com")),
-		"a base URL with a port and path":   gen0sec(staticKeys, baseURL("https://capd.example.com:8443/captcha/")),
+		"a base URL with a port and path":   gen0sec(staticKeys, baseURL("https://captcha.example.com:8443/captcha/")),
 		"a base URL on localhost":           gen0sec(staticKeys, baseURL("http://localhost:3000")),
 		"a base URL on 127.0.0.1":           gen0sec(staticKeys, baseURL("http://127.0.0.1:3000/")),
 		"a base URL on the IPv6 loopback":   gen0sec(staticKeys, baseURL("http://[::1]:3000")),
@@ -1360,17 +1360,17 @@ func TestSynapseProxy_RejectsGen0secCaptcha(t *testing.T) {
 		}, needsAPIKey},
 	}
 	for name, url := range map[string]string{
-		"plain http":                 "http://capd.example.com",
+		"plain http":                 "http://captcha.example.com",
 		"http on a localhost suffix": "http://localhost.example.com",
 		"http on a 127 suffix":       "http://127.0.0.1.example.com",
-		"another scheme":             "ftp://capd.example.com",
-		"no scheme":                  "capd.example.com",
+		"another scheme":             "ftp://captcha.example.com",
+		"no scheme":                  "captcha.example.com",
 		"no host":                    "https://",
-		"userinfo":                   "https://user:pass@capd.example.com",
-		"userinfo on localhost":      "http://localhost@capd.example.com",
-		"a query":                    "https://capd.example.com?a=1",
-		"a fragment":                 "https://capd.example.com/#a",
-		"a space":                    "https://capd.example.com/a b",
+		"userinfo":                   "https://user:pass@captcha.example.com",
+		"userinfo on localhost":      "http://localhost@captcha.example.com",
+		"a query":                    "https://captcha.example.com?a=1",
+		"a fragment":                 "https://captcha.example.com/#a",
+		"a space":                    "https://captcha.example.com/a b",
 	} {
 		cases["a base URL with "+name] = rejected{gen0sec(baseURL(url)), badURL}
 	}

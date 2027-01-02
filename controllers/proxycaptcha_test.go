@@ -331,7 +331,7 @@ func platformAPIKey(s *synapsev1alpha1.SynapseProxySpec) {
 
 func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
 	gen0sec := func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.Provider = "gen0sec" }
-	withBaseURL := func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.BaseURL = "https://capd.example.com" }
+	withBaseURL := func(c *synapsev1alpha1.ProxyCaptchaSpec) { c.BaseURL = "https://captcha.example.com" }
 
 	t.Run("without keys only the provider is rendered, next to the API key", func(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey),
@@ -348,7 +348,7 @@ func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(gen0sec, withBaseURL)),
 			CaptchaSecrets: captchaKeys()})
 		wantAt(t, tree, "proxy.captcha.provider", "gen0sec")
-		wantAt(t, tree, "proxy.captcha.base_url", "https://capd.example.com")
+		wantAt(t, tree, "proxy.captcha.base_url", "https://captcha.example.com")
 		wantAt(t, tree, "proxy.captcha.site_key", captchaSite)
 		wantAt(t, tree, "proxy.captcha.secret_key", captchaSecret)
 		wantAt(t, tree, "proxy.captcha.jwt_secret", captchaJWT)
@@ -357,7 +357,7 @@ func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
 	t.Run("a base URL with fetched keys", func(t *testing.T) {
 		tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys, withBaseURL), platformAPIKey),
 			APIKey: "test-api-key"})
-		wantAt(t, tree, "proxy.captcha.base_url", "https://capd.example.com")
+		wantAt(t, tree, "proxy.captcha.base_url", "https://captcha.example.com")
 	})
 
 	t.Run("a partial set of keys is refused", func(t *testing.T) {
@@ -386,6 +386,24 @@ func TestRenderProxyConfig_Gen0secCaptcha(t *testing.T) {
 			baseURLConfig), APIKey: "test-api-key"})
 		wantAt(t, tree, "proxy.captcha.base_url", "https://other.example.com")
 	})
+
+	for setting, config := range map[string]string{
+		"platform.enabled":  `{"platform": {"enabled": false}}`,
+		"platform.base_url": `{"platform": {"base_url": ""}}`,
+	} {
+		t.Run("fetched keys are refused with "+setting+" off", func(t *testing.T) {
+			_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey,
+				rawConfig(config)), APIKey: "test-api-key"})
+			if len(errs) != 1 || errs[0].Field != "spec.config."+setting {
+				t.Errorf("errs = %v", errs)
+			}
+		})
+
+		t.Run("static keys allow "+setting+" off", func(t *testing.T) {
+			renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(gen0sec), rawConfig(config)),
+				CaptchaSecrets: captchaKeys()})
+		})
+	}
 
 	t.Run("spec.config may not set keys, also without spec.captcha keys", func(t *testing.T) {
 		_, errs := RenderProxyConfig(ProxyConfigInput{Proxy: proxyForConfig(proxyCaptcha(fetchedKeys), platformAPIKey,
