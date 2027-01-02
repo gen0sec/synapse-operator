@@ -345,6 +345,12 @@ func TestSynapse0811ProxyProtocolTrust(t *testing.T) {
 // client address ip. The log of a pod that is gone goes with it.
 func (c *cluster) seenInLog(t *testing.T, ip string) bool {
 	t.Helper()
+	return c.proxyLogged(t, regexp.MustCompile(`src_ip[^0-9]{1,8}`+regexp.QuoteMeta(ip)+`\b`))
+}
+
+// proxyLogged reports whether the log of a pod of the proxy matches.
+func (c *cluster) proxyLogged(t *testing.T, want *regexp.Regexp) bool {
+	t.Helper()
 	cfg, err := clientcmd.BuildConfigFromFlags("", os.Getenv("E2E_KUBECONFIG"))
 	if err != nil {
 		t.Fatal(err)
@@ -357,10 +363,9 @@ func (c *cluster) seenInLog(t *testing.T, ip string) bool {
 	if err := c.k8s.List(c.ctx, &pods, client.InNamespace(proxyNamespace), client.MatchingLabels{proxyLabel: proxyKey.Name}); err != nil {
 		t.Fatal(err)
 	}
-	found := regexp.MustCompile(`src_ip[^0-9]{1,8}` + regexp.QuoteMeta(ip) + `\b`)
 	for _, p := range pods.Items {
 		raw, err := cs.CoreV1().Pods(proxyNamespace).GetLogs(p.Name, &corev1.PodLogOptions{Container: "synapse"}).DoRaw(c.ctx)
-		if err == nil && found.Match(raw) {
+		if err == nil && want.Match(raw) {
 			return true
 		}
 	}
