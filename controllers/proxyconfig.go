@@ -223,6 +223,7 @@ func RenderProxyConfig(in ProxyConfigInput) (ProxyConfigOutput, field.ErrorList)
 		return ProxyConfigOutput{}, field.ErrorList{field.InternalError(specPath, err)}
 	}
 	errs = append(errs, mergeConfig(cfg, raw, specPath.Child("config"))...)
+	dropIDSEngineDefaults(cfg, raw)
 
 	internalPort, portErr := internalServicesPort(cfg, specPath.Child("config"))
 	if portErr != nil {
@@ -490,6 +491,47 @@ func checkOwnedConfigKeysIn(keys []ownedConfigKey, raw map[string]any, base *fie
 		}
 	}
 	return errs
+}
+
+// dropIDSEngineDefaults takes back the defaults that start the IDS when the
+// node's agent inspects the decrypted traffic (ids.post_tls.mode offload).
+//
+// The defaults turn the IDS on for the inspection a proxy runs inline. Under
+// offload the proxy runs none, yet ids.enabled still starts Synapse's packet
+// IDS on the pod's interface, through AF_PACKET when XDP is unavailable. That
+// repeats the agent's work. Mode off is left alone: no agent takes over there.
+//
+// raw is spec.config. One that sets ids.enabled, or gives an interface an IDS
+// feature, which Synapse refuses with the IDS off, keeps the defaults.
+func dropIDSEngineDefaults(cfg, raw map[string]any) {
+	ids, _ := cfg["ids"].(map[string]any)
+	postTLS, _ := ids["post_tls"].(map[string]any)
+	if postTLS["mode"] != "offload" {
+		return
+	}
+	set, _ := raw["ids"].(map[string]any)
+	if _, ok := set["enabled"]; ok || interfaceRunsIDS(raw) {
+		return
+	}
+	ids["enabled"] = false
+	if _, ok := set["rule_paths"]; !ok {
+		delete(ids, "rule_paths")
+	}
+}
+
+// interfaceRunsIDS reports whether an entry of network.interfaces lists an IDS
+// feature.
+func interfaceRunsIDS(raw map[string]any) bool {
+	network, _ := raw["network"].(map[string]any)
+	interfaces, _ := network["interfaces"].(map[string]any)
+	for _, entry := range interfaces {
+		spec, _ := entry.(map[string]any)
+		features, _ := spec["features"].([]any)
+		if slices.Contains(features, any("ids")) || slices.Contains(features, any("ids_egress")) {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeConfig overlays src, which is spec.config, on dst. Objects merge key

@@ -622,6 +622,48 @@ func TestRenderProxyConfig_RawConfigMergesOverDefaults(t *testing.T) {
 	}
 }
 
+// With post-TLS inspection offloaded to the node's agent, the defaults do not
+// start an IDS in the proxy too. Every other mode keeps it, and so does a
+// spec.config that asks for it.
+func TestRenderProxyConfig_OffloadStartsNoIDSInTheProxy(t *testing.T) {
+	defaultPaths := []string{"/etc/synapse/rules/*.rules"}
+	custom := []string{"/custom/*.rules"}
+	for name, c := range map[string]struct {
+		config  string
+		enabled any // nil: the key is absent
+		paths   []string
+	}{
+		"offload":                    {`{"ids": {"post_tls": {"mode": "offload", "socket": "/run/synapse/ids-l7.sock"}}}`, false, nil},
+		"offload, own rule paths":    {`{"ids": {"rule_paths": ["/custom/*.rules"], "post_tls": {"mode": "offload"}}}`, false, custom},
+		"offload, no interface ids":  {`{"network": {"interfaces": {"wan": {"match": {"name": "eth0"}, "features": ["firewall"]}}}, "ids": {"post_tls": {"mode": "offload"}}}`, false, nil},
+		"offload, enabled":           {`{"ids": {"enabled": true, "post_tls": {"mode": "offload"}}}`, true, defaultPaths},
+		"offload, enabled and paths": {`{"ids": {"enabled": true, "rule_paths": ["/custom/*.rules"], "post_tls": {"mode": "offload"}}}`, true, custom},
+		"offload, enabled removed":   {`{"ids": {"enabled": null, "post_tls": {"mode": "offload"}}}`, nil, defaultPaths},
+		// Synapse refuses an interface with either feature and no IDS.
+		"offload, interface ids":        {`{"network": {"interfaces": {"lan": {"match": {"name": "eth1"}}, "wan": {"match": {"name": "eth0"}, "features": ["firewall", "ids"]}}}, "ids": {"post_tls": {"mode": "offload"}}}`, true, defaultPaths},
+		"offload, interface ids_egress": {`{"network": {"interfaces": {"wan": {"match": {"name": "eth0"}, "features": ["ids_egress"]}}}, "ids": {"post_tls": {"mode": "offload"}}}`, true, defaultPaths},
+		// Nothing else inspects the traffic of these.
+		"off":    {`{"ids": {"post_tls": {"mode": "off"}}}`, true, defaultPaths},
+		"inline": {`{"ids": {"post_tls": {"mode": "inline"}}}`, true, defaultPaths},
+		"unset":  {`{}`, true, defaultPaths},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tree := renderedTree(t, ProxyConfigInput{Proxy: proxyForConfig(rawConfig(c.config))})
+			if c.enabled == nil {
+				wantAbsent(t, tree, "ids.enabled")
+			} else {
+				wantAt(t, tree, "ids.enabled", c.enabled)
+			}
+			if c.paths == nil {
+				wantAbsent(t, tree, "ids.rule_paths")
+			} else if got, _ := at(tree, "ids.rule_paths"); !slices.Equal(stringsOf(got), c.paths) {
+				t.Errorf("ids.rule_paths = %v, want %v", got, c.paths)
+			}
+			wantAt(t, tree, "ids.enforce_block", true)
+		})
+	}
+}
+
 // The literal list is the contract. A key added to or dropped from the
 // renderer's own table without a matching change here fails the test.
 func TestRenderProxyConfig_RefusesKeysItOwns(t *testing.T) {

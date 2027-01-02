@@ -20,6 +20,8 @@ ids:
   enforce_block: true
   # A rule path is what starts the engine, even when it matches no file. The
   # rules managed on the platform load next to whatever is found here.
+  # With ids.post_tls.mode offload, enabled renders false and this path is
+  # dropped, unless spec.config asks for the IDS (dropIDSEngineDefaults).
   rule_paths:
     - /etc/synapse/rules/*.rules
 

@@ -5,6 +5,7 @@ package e2e
 import (
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -28,6 +29,45 @@ const (
 	configMapVolume  = "lists"
 	configMapMounted = "/etc/e2e-lists"
 )
+
+// idsStarted is what Synapse logs at the start when ids.enabled is true,
+// whether the packet IDS then runs on XDP or on AF_PACKET.
+var idsStarted = regexp.MustCompile(`thalamus_ids worker uses|thalamus IDS capture auto-resolved to AF_PACKET`)
+
+// offloadStarted is what Synapse logs when the proxy hands its decrypted
+// traffic to the agent.
+var offloadStarted = regexp.MustCompile(`Thalamus post-TLS IDS: offload`)
+
+// Under post_tls offload the proxy starts no packet IDS of its own, and a
+// spec.config that turns the IDS on still gets one.
+func TestProxyOffloadStartsNoIDS(t *testing.T) {
+	c := newCluster(t)
+	c.startCheckedProxy(t, func(s *synapsev1alpha1.SynapseProxySpec) {
+		logLevel("info")(s)
+		rawConfig(`{"ids":{` + offload + `}}`)(s)
+	})
+	eventually(t, afterASync, "the proxy becomes ready", c.ready)
+	eventually(t, soon, "the proxy offloads the inspection", func() string {
+		if !c.proxyLogged(t, offloadStarted) {
+			return "the log has no start of the offload"
+		}
+		return ""
+	})
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Second) {
+		if c.proxyLogged(t, idsStarted) {
+			t.Fatal("the proxy starts a packet IDS beside the offload")
+		}
+	}
+
+	c.setSpec(t, rawConfig(`{"ids":{"enabled":true,`+offload+`}}`))
+	eventually(t, afterASync, "the proxy is ready with the IDS on", c.ready)
+	eventually(t, soon, "the proxy starts the IDS it was asked for", func() string {
+		if !c.proxyLogged(t, idsStarted) {
+			return "the log has no start of the IDS"
+		}
+		return ""
+	})
+}
 
 // A hostPath for post_tls offload reaches the proxy, and the config is checked
 // without it. A refusal is then no verdict, which Required holds, and a
